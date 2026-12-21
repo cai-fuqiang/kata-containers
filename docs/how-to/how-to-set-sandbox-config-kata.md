@@ -256,3 +256,24 @@ the configuration entry:
 | `path`  | `valid_hypervisor_paths` | Valid hypervisors to run the container VM |
 | `vhost_user_store_path`  | `valid_vhost_user_store_paths` | Valid paths for vhost-user related files|
 | `virtio_fs_daemon`  | `valid_virtio_fs_daemon_paths` | Valid paths for the `virtiofsd` daemon |
+
+## Dragonball pod-shared ext4 upper configuration
+
+The Rust runtime accepts `ext4_upper_template`, `ext4_upper_dir`, and
+`ext4_upper_allow_copy` in `[hypervisor.dragonball]`. When both paths are set
+and `shared_fs = "inline-virtio-fs"`, the runtime clones the ext4 template once
+per Pod and uses it as the writable OverlayFS upper for every business
+container, while Dragonball's built-in Nydus serves each container's RAFS
+lower. No standalone nydusd process is required. The default paths are empty
+and copy fallback defaults to `false`; configuring only one path is rejected,
+and configuring both paths requires `shared_fs = "inline-virtio-fs"`. Other
+shared filesystem types (including `virtio-fs` and `virtio-fs-nydus`) are
+rejected when the ext4 upper paths are configured.
+
+Use an ext4 image as the template and an existing absolute instance directory on
+the same host filesystem. The helper opens the template read-only, creates
+`<sandbox>/ext4-upper/upper.ext4` without replacing existing instances, and
+requires reflink by default. Setting `ext4_upper_allow_copy = true` explicitly
+permits regular copy when reflink is unavailable; logs identify the actual mode.
+The runtime must confirm device removal or VMM exit before deleting the upper.
+These configuration keys are not exposed as sandbox annotations.

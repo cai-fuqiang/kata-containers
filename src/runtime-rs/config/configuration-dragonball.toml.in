@@ -289,6 +289,20 @@ guest_swap_size_percent = 100
 # Default 60.
 guest_swap_create_threshold_secs = 60
 
+# Optional ext4 writable upper for Dragonball's built-in Nydus rootfs
+# composition. Requires shared_fs = "inline-virtio-fs". Both paths must be
+# nonempty to enable composition. An upper instance is created from this ext4
+# template, never attached from the template itself.
+ext4_upper_template = ""
+
+# Host directory that will own per-sandbox shared upper instances. Keep empty
+# to retain the legacy Nydus snapshotdir+overlay behavior.
+ext4_upper_dir = ""
+
+# Allow an ordinary copy when reflink creation is unsupported or images span
+# different host filesystems. Disabled means strict reflink only.
+ext4_upper_allow_copy = false
+
 [hypervisor.dragonball.factory]
 # VM templating support. Once enabled, new VMs are restored from the template
 # initialized with `kata-ctl factory init`.

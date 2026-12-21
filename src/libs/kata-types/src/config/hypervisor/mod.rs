@@ -1734,6 +1734,16 @@ pub struct Factory {
 /// Common configuration information for hypervisors.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Hypervisor {
+    /// Read-only ext4 template used for the Dragonball built-in Nydus Pod-shared upper.
+    #[serde(default)]
+    pub ext4_upper_template: String,
+    /// Host directory for per-sandbox Pod upper instances; use the template's reflink filesystem.
+    #[serde(default)]
+    pub ext4_upper_dir: String,
+    /// Explicitly permit a regular copy when reflink is unavailable.
+    #[serde(default)]
+    pub ext4_upper_allow_copy: bool,
+
     /// Path to the hypervisor executable.
     #[serde(default)]
     pub path: String,
@@ -2424,5 +2434,27 @@ mod tests {
             blockdev_info_with_sectors(65536, 512).validate().is_err(),
             "logical > physical should be rejected"
         );
+    }
+
+    #[test]
+    fn test_ext4_upper_config_roundtrip() {
+        let config = serde_json::json!({
+            "ext4_upper_template": "/disk/template.ext4",
+            "ext4_upper_dir": "/disk/instances",
+            "ext4_upper_allow_copy": true
+        });
+        let parsed: Hypervisor = serde_json::from_value(config.clone()).unwrap();
+        let serialized = serde_json::to_value(parsed).unwrap();
+        for key in [
+            "ext4_upper_template",
+            "ext4_upper_dir",
+            "ext4_upper_allow_copy",
+        ] {
+            assert_eq!(serialized[key], config[key]);
+        }
+        let defaults = serde_json::to_value(Hypervisor::default()).unwrap();
+        assert_eq!(defaults["ext4_upper_template"], "");
+        assert_eq!(defaults["ext4_upper_dir"], "");
+        assert_eq!(defaults["ext4_upper_allow_copy"], false);
     }
 }

@@ -114,7 +114,6 @@ impl NydusRootfs {
                             share_fs,
                             sid,
                             cid,
-                            rafs_meta,
                             &extra_options,
                             prefetch_list_path,
                         )
@@ -255,33 +254,14 @@ impl NydusRootfs {
         share_fs: &Arc<dyn ShareFs>,
         sid: &str,
         cid: &str,
-        rafs_meta: &str,
         extra_options: &NydusExtraOptions,
         prefetch_list_path: Option<String>,
     ) -> Result<(Option<Storage>, String, Option<String>)> {
         let share_fs_mount = share_fs.get_share_fs_mount();
 
-        // Mount rafs via DeviceManager (inline mode uses built-in nydusd).
-        // This is different from standalone mode which uses nydusd API.
-        let rafs_mnt = crate::share_fs::do_get_guest_share_path(HYBRID_ROOTFS_LOWER_DIR, cid, true);
-        crate::share_fs::rafs_mount(
-            device_manager,
-            sid,
-            rafs_meta.to_string(),
-            rafs_mnt.clone(),
-            extra_options.config.clone(),
-            prefetch_list_path,
-        )
-        .await
-        .context("failed to do rafs mount")?;
-
-        // Create rootfs directory on the host side.
-        // In inline mode, we use PASSTHROUGH_FS_DIR subdirectory.
-        let container_share_dir = get_host_rw_shared_path(sid)
-            .join(PASSTHROUGH_FS_DIR)
-            .join(cid);
-        let rootfs_dir = container_share_dir.join(ROOTFS);
-        fs::create_dir_all(rootfs_dir).context("failed to create directory")?;
+        let lowerdir =
+            prepare_inline_nydus_lower(device_manager, sid, cid, extra_options, prefetch_list_path)
+                .await?;
 
         // Guest mount point
         let rootfs_guest_path = do_get_guest_path(ROOTFS, cid, false, false);
@@ -300,10 +280,7 @@ impl NydusRootfs {
 
         // Build overlay options for guest kernel overlay
         let options = vec![
-            format!(
-                "lowerdir={}",
-                do_get_guest_path(HYBRID_ROOTFS_LOWER_DIR, cid, false, true)
-            ),
+            format!("lowerdir={lowerdir}"),
             format!(
                 "workdir={}",
                 do_get_guest_path(
@@ -327,9 +304,9 @@ impl NydusRootfs {
 
         info!(
             sl!(),
-            "nydus inline overlay storage: mount_point={}, rafs_mnt={}",
+            "nydus inline overlay storage: mount_point={}, lowerdir={}",
             rootfs_guest_path,
-            rafs_mnt
+            lowerdir
         );
 
         Ok((
@@ -421,9 +398,54 @@ impl Rootfs for NydusRootfs {
     }
 }
 
+/// Mount the built-in Dragonball Nydus RAFS lower for a container and ensure
+/// the guest rootfs mount point directory exists on the host.
+///
+/// Returns the guest-visible lower directory for the container overlay.
+pub(crate) async fn prepare_inline_nydus_lower(
+    device_manager: &RwLock<DeviceManager>,
+    sid: &str,
+    cid: &str,
+    extra_options: &NydusExtraOptions,
+    prefetch_list_path: Option<String>,
+) -> Result<String> {
+    match extra_options.fs_version.as_str() {
+        NYDUS_ROOTFS_V5 | NYDUS_ROOTFS_V6 => {}
+        _ => {
+            let errstr = "invalid nydus rootfs version, expected v5 or v6";
+            error!(sl!(), "{}", errstr);
+            return Err(anyhow!(errstr));
+        }
+    }
+
+    // Mount rafs via DeviceManager (inline mode uses built-in nydusd).
+    // This is different from standalone mode which uses nydusd API.
+    let rafs_mnt = crate::share_fs::do_get_guest_share_path(HYBRID_ROOTFS_LOWER_DIR, cid, true);
+    crate::share_fs::rafs_mount(
+        device_manager,
+        sid,
+        extra_options.source.clone(),
+        rafs_mnt,
+        extra_options.config.clone(),
+        prefetch_list_path,
+    )
+    .await
+    .context("failed to do rafs mount")?;
+
+    // Create rootfs directory on the host side so the guest mount point exists.
+    // In inline mode, we use PASSTHROUGH_FS_DIR subdirectory.
+    let rootfs_dir = get_host_rw_shared_path(sid)
+        .join(PASSTHROUGH_FS_DIR)
+        .join(cid)
+        .join(ROOTFS);
+    fs::create_dir_all(rootfs_dir).context("failed to create directory")?;
+
+    Ok(do_get_guest_path(HYBRID_ROOTFS_LOWER_DIR, cid, false, true))
+}
+
 // Check prefetch files list path, and if invalid, discard it directly.
 // As the result of caller `rafs_mount`, it returns `Option<String>`.
-async fn get_nydus_prefetch_files(nydus_prefetch_path: String) -> Option<String> {
+pub(crate) async fn get_nydus_prefetch_files(nydus_prefetch_path: String) -> Option<String> {
     // nydus_prefetch_path is an annotation and pod with it will indicate
     // that prefetch_files will be included.
     if nydus_prefetch_path.is_empty() {
