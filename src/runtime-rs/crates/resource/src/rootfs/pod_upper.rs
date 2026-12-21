@@ -288,7 +288,7 @@ impl PodUpper {
         }
         state.attachment = AttachmentState::Detached;
         drop(state);
-        self.upper.cleanup()
+        self.upper.cleanup_for_sandbox()
     }
 }
 

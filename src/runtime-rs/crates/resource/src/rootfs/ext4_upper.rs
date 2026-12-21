@@ -174,6 +174,17 @@ impl Ext4Upper {
         }
         remove_if_present(self.path.parent().context("upper parent")?, true)
     }
+
+    /// Clean up an upper created with `create_for_sandbox`, including its
+    /// now-empty sandbox ownership directory. This deliberately uses
+    /// `remove_dir` rather than recursive removal so unexpected residue is
+    /// preserved and reported to the caller.
+    pub(crate) fn cleanup_for_sandbox(&self) -> Result<()> {
+        self.cleanup()?;
+        let instance = self.path.parent().context("upper instance directory")?;
+        let sandbox = instance.parent().context("upper sandbox directory")?;
+        remove_if_present(sandbox, true).context("remove empty upper sandbox directory")
+    }
 }
 
 fn remove_if_present(path: &Path, directory: bool) -> Result<()> {
@@ -248,6 +259,32 @@ mod tests {
         // A failed strict attempt must not poison a later explicit copy attempt.
         let upper = Ext4Upper::create(&src, root.path(), "sandbox", "one", true).unwrap();
         upper.cleanup().unwrap();
+    }
+
+    #[test]
+    fn test_ext4_upper_sandbox_cleanup_removes_empty_owner_directory() {
+        let root = tempfile::tempdir_in("/dev/shm").unwrap();
+        let src = template(root.path());
+        let upper = Ext4Upper::create_for_sandbox(&src, root.path(), "sandbox", true).unwrap();
+
+        upper.cleanup_for_sandbox().unwrap();
+
+        assert!(!root.path().join("sandbox").exists());
+        assert!(src.exists());
+    }
+
+    #[test]
+    fn test_ext4_upper_sandbox_cleanup_preserves_unexpected_residue() {
+        let root = tempfile::tempdir_in("/dev/shm").unwrap();
+        let src = template(root.path());
+        let upper = Ext4Upper::create_for_sandbox(&src, root.path(), "sandbox", true).unwrap();
+        let residue = root.path().join("sandbox/unexpected");
+        fs::write(&residue, b"preserve").unwrap();
+
+        assert!(upper.cleanup_for_sandbox().is_err());
+
+        assert_eq!(fs::read(&residue).unwrap(), b"preserve");
+        assert!(!upper.path().exists());
     }
 
     #[test]
