@@ -181,6 +181,7 @@ futures = "0.3.30"
 go-flag = "0.1.0"
 gpt = "4.1.0"
 hex = "0.4.3"
+http-body = "1"
 http-body-util = "0.1"
 hyper = { features = ["client", "http1", "server"], version = "1.10.1" }
 hyper-util = { features = [

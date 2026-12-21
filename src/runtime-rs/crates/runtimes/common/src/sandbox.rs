@@ -83,6 +83,20 @@ pub trait Sandbox: Send + Sync {
     // set agent policy
     async fn set_policy(&self, policy: &str) -> Result<()>;
 
+    async fn export_container_upper(
+        &self,
+        _request: agent::ExportContainerUpperRequest,
+    ) -> Result<agent::ExportContainerUpperResponse> {
+        anyhow::bail!("pod upper export is not supported by this sandbox")
+    }
+
+    async fn remove_container_upper(
+        &self,
+        _request: agent::RemoveContainerUpperRequest,
+    ) -> Result<agent::Empty> {
+        anyhow::bail!("pod upper removal is not supported by this sandbox")
+    }
+
     async fn uses_pod_upper(&self) -> bool {
         false
     }

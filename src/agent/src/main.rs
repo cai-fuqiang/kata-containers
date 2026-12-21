@@ -53,6 +53,7 @@ mod netlink;
 mod network;
 mod passfd_io;
 mod pci;
+mod pod_upper;
 pub mod random;
 mod sandbox;
 mod signal;

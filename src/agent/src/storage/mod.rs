@@ -308,6 +308,16 @@ async fn acquire_storages_with_handlers(
 ) -> Result<StorageAcquisition> {
     let mut acquired = Vec::new();
     let mut reused = Vec::new();
+    let mut upper_directories = Vec::new();
+    if let Some(cid) = cid.as_deref() {
+        for storage in &storages {
+            if let Some(directory) =
+                crate::pod_upper::tracked_directory(&storage.driver_options, cid)?
+            {
+                upper_directories.push(directory);
+            }
+        }
+    }
     let result = add_storages_inner(
         logger.clone(),
         storages,
@@ -333,7 +343,16 @@ async fn acquire_storages_with_handlers(
         }
         return Err(error);
     }
-    result
+    let result = result?;
+    if let Some(cid) = cid {
+        let mut sandbox = sandbox.lock().await;
+        for directory in upper_directories {
+            sandbox
+                .container_upper_dirs
+                .insert(cid.clone(), directory.display().to_string());
+        }
+    }
+    Ok(result)
 }
 
 async fn preserve_rollback_owner(acquired: &[String], sandbox: &Arc<Mutex<Sandbox>>, cid: &str) {
@@ -2052,6 +2071,36 @@ mod tests {
             shared,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn add_storages_registers_a_container_upper() {
+        let upper = Arc::new(UpperHandler::default());
+        let overlay = Arc::new(OverlayHandler {
+            events: upper.events.clone(),
+            fail_cleanup: Some(Arc::new(AtomicBool::new(false))),
+        });
+        let handlers = test_handlers(upper, overlay);
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let mut storage = test_storage("overlay", "/overlay", false);
+        storage.driver_options =
+            vec!["io.katacontainers.volume.overlayfs.pod_upper_dir=/pod/containers/cid".into()];
+
+        add_storages_with_handlers(
+            logger,
+            vec![storage],
+            &sandbox,
+            Some("cid".into()),
+            &handlers,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            sandbox.lock().await.container_upper_dirs.get("cid"),
+            Some(&"/pod/containers/cid".to_string()),
+        );
     }
 
     #[tokio::test]

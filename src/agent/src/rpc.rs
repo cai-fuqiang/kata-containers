@@ -341,6 +341,8 @@ impl AgentService {
         // After all those storages have been processed, no matter the order
         // here, the agent will rely on rustjail (using the oci.Mounts
         // list) to bind mount all of them inside the container.
+        let creation = crate::pod_upper::operation_lock(&self.sandbox, &cid).await;
+        let _creation_guard = creation.lock().await;
         let m = add_storages(
             sl(),
             req.storages.clone(),
@@ -1763,6 +1765,51 @@ impl agent_ttrpc::AgentService for AgentService {
         let root_path = PathBuf::from(KATA_GUEST_SHARE_DIR);
         do_copy_file(&req, &root_path).map_ttrpc_err(same)?;
 
+        Ok(Empty::new())
+    }
+
+    async fn export_container_upper(
+        &self,
+        ctx: &TtrpcContext,
+        req: protocols::agent::ExportContainerUpperRequest,
+    ) -> ttrpc::Result<protocols::agent::ExportContainerUpperResponse> {
+        trace_rpc_call!(ctx, "export_container_upper", req);
+        is_allowed(&req).await?;
+        let (data, archive_size, export_id) = crate::pod_upper::read_export(
+            &self.sandbox,
+            &req.container_id,
+            req.offset,
+            req.max_size,
+            &req.export_id,
+        )
+        .await
+        .map_ttrpc_err(same)?;
+        Ok(protocols::agent::ExportContainerUpperResponse {
+            data,
+            archive_size,
+            export_id,
+            ..Default::default()
+        })
+    }
+
+    async fn remove_container_upper(
+        &self,
+        ctx: &TtrpcContext,
+        req: protocols::agent::RemoveContainerUpperRequest,
+    ) -> ttrpc::Result<Empty> {
+        trace_rpc_call!(ctx, "remove_container_upper", req);
+        is_allowed(&req).await?;
+        let result = if req.export_id.is_empty() {
+            crate::pod_upper::remove(&self.sandbox, &req.container_id).await
+        } else {
+            crate::pod_upper::discard_export_session(
+                &self.sandbox,
+                &req.container_id,
+                &req.export_id,
+            )
+            .await
+        };
+        result.map_ttrpc_err(same)?;
         Ok(Empty::new())
     }
 

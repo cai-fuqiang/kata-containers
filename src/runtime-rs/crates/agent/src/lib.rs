@@ -13,6 +13,9 @@ pub mod kata;
 mod log_forwarder;
 mod sock;
 pub mod types;
+pub use protocols::agent::{
+    ExportContainerUpperRequest, ExportContainerUpperResponse, RemoveContainerUpperRequest,
+};
 pub use types::{
     ARPNeighbor, ARPNeighbors, AddArpNeighborRequest, AddSwapPathRequest, AddSwapRequest,
     BlkioStatsEntry, CheckRequest, CloseStdinRequest, ContainerID, ContainerProcessID,
@@ -93,6 +96,15 @@ pub trait Agent: AgentManager + HealthService + Send + Sync {
 
     // utils
     async fn copy_file(&self, req: CopyFileRequest) -> Result<Empty>;
+    async fn export_container_upper(
+        &self,
+        _req: ExportContainerUpperRequest,
+    ) -> Result<ExportContainerUpperResponse> {
+        anyhow::bail!("pod upper export is not supported by the test agent")
+    }
+    async fn remove_container_upper(&self, _req: RemoveContainerUpperRequest) -> Result<Empty> {
+        anyhow::bail!("pod upper removal is not supported by the test agent")
+    }
     async fn get_metrics(&self, req: Empty) -> Result<MetricsResponse>;
     async fn get_oom_event(&self, req: Empty) -> Result<OomEventResponse>;
     async fn get_ip_tables(&self, req: GetIPTablesRequest) -> Result<GetIPTablesResponse>;

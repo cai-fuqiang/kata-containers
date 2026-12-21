@@ -72,6 +72,8 @@ service AgentService {
 	rpc MemHotplugByProbe(MemHotplugByProbeRequest) returns (google.protobuf.Empty);
 	rpc SetGuestDateTime(SetGuestDateTimeRequest) returns (google.protobuf.Empty);
 	rpc CopyFile(CopyFileRequest) returns (google.protobuf.Empty);
+	rpc ExportContainerUpper(ExportContainerUpperRequest) returns (ExportContainerUpperResponse);
+	rpc RemoveContainerUpper(RemoveContainerUpperRequest) returns (google.protobuf.Empty);
 	rpc GetOOMEvent(GetOOMEventRequest) returns (OOMEvent);
 	rpc AddSwap(AddSwapRequest) returns (google.protobuf.Empty);
 	rpc AddSwapPath(AddSwapPathRequest) returns (google.protobuf.Empty);
@@ -564,6 +566,24 @@ message StringUser {
 	string uid = 1;
 	string gid = 2;
 	repeated string additionalGids = 3;
+}
+
+message ExportContainerUpperRequest {
+	string container_id = 1;
+	uint64 offset = 2;
+	uint32 max_size = 3;
+	string export_id = 4;
+}
+
+message ExportContainerUpperResponse {
+	bytes data = 1;
+	uint64 archive_size = 2;
+	string export_id = 3;
+}
+
+message RemoveContainerUpperRequest {
+	string container_id = 1;
+	string export_id = 2;
 }
 
 message CopyFileRequest {

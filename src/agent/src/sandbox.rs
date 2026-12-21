@@ -122,6 +122,10 @@ pub struct Sandbox {
     pub network: Network,
     pub mounts: Vec<String>,
     pub container_mounts: HashMap<String, Vec<String>>,
+    pub container_upper_dirs: HashMap<String, String>,
+    pub upper_operations: HashMap<String, Arc<Mutex<()>>>,
+    pub upper_exports: HashMap<String, PathBuf>,
+    pub upper_export_root: PathBuf,
     /// Failed-create IDs whose guest resources were fully rolled back.
     /// A successful RemoveContainer consumes this marker.
     pub cleaned_failed_creates: HashSet<String>,
@@ -164,6 +168,10 @@ impl Sandbox {
             containers: HashMap::new(),
             mounts: Vec::new(),
             container_mounts: HashMap::new(),
+            container_upper_dirs: HashMap::new(),
+            upper_operations: HashMap::new(),
+            upper_exports: HashMap::new(),
+            upper_export_root: PathBuf::from("/run/kata-containers/upper-exports"),
             cleaned_failed_creates: HashSet::new(),
             container_verity_devices: HashMap::new(),
             uevent_map: HashMap::new(),

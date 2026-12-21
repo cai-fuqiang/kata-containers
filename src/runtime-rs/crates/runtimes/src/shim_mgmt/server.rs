@@ -54,6 +54,9 @@ impl MgmtServer {
         // start an infinite loop, which serves the incomming uds stream
         loop {
             let (stream, _) = listener.accept().await.unwrap();
+            let is_root = stream
+                .peer_cred()
+                .is_ok_and(|credential| credential.uid() == 0);
             let io = TokioIo::new(stream);
             let me = self.clone();
             // spawn a light weight thread to multiplex to the handler
@@ -61,7 +64,12 @@ impl MgmtServer {
                 if let Err(err) = http1::Builder::new()
                     .serve_connection(
                         io,
-                        service_fn(|request| handler_mux(me.sandbox.clone(), request)),
+                        service_fn(move |mut request| {
+                            if is_root {
+                                request.extensions_mut().insert(super::handlers::RootCaller);
+                            }
+                            handler_mux(me.sandbox.clone(), request)
+                        }),
                     )
                     .await
                 {

@@ -12,8 +12,9 @@ use agent::ResizeVolumeRequest;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use common::Sandbox;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{combinators::BoxBody, BodyExt, Full};
 use hyper::{body::Incoming, Method, Request, Response, StatusCode};
+use std::io;
 use std::{str, sync::Arc};
 use url::Url;
 
@@ -22,34 +23,51 @@ use shim_interface::shim_mgmt::{
     DIRECT_VOLUME_STATS_URL, IP6_TABLE_URL, IP_TABLE_URL, METRICS_URL,
 };
 
+pub(crate) type ResponseBody = BoxBody<Bytes, io::Error>;
+
+#[derive(Clone)]
+pub(crate) struct RootCaller;
+
+fn full_response(response: Response<Full<Bytes>>) -> Response<ResponseBody> {
+    response.map(|body| body.map_err(|never| match never {}).boxed())
+}
+
 // main router for response, this works as a multiplexer on
 // http arrival which invokes the corresponding handler function
 pub(crate) async fn handler_mux(
     sandbox: Arc<dyn Sandbox>,
     req: Request<Incoming>,
-) -> Result<Response<Full<Bytes>>> {
+) -> Result<Response<ResponseBody>> {
     info!(
         sl!(),
         "mgmt-svr(mux): recv req, method: {}, uri: {}",
         req.method(),
         req.uri().path()
     );
-    match (req.method(), req.uri().path()) {
-        (&Method::GET, AGENT_URL) => agent_url_handler(sandbox, req).await,
+    let response = match (req.method(), req.uri().path()) {
+        (&Method::GET, AGENT_URL) => full_response(agent_url_handler(sandbox, req).await?),
         (&Method::PUT, IP_TABLE_URL) | (&Method::GET, IP_TABLE_URL) => {
-            ip_table_handler(sandbox, req).await
+            full_response(ip_table_handler(sandbox, req).await?)
         }
         (&Method::PUT, IP6_TABLE_URL) | (&Method::GET, IP6_TABLE_URL) => {
-            ipv6_table_handler(sandbox, req).await
+            full_response(ipv6_table_handler(sandbox, req).await?)
         }
-        (&Method::POST, DIRECT_VOLUME_STATS_URL) => direct_volume_stats_handler(sandbox, req).await,
+        (&Method::POST, DIRECT_VOLUME_STATS_URL) => {
+            full_response(direct_volume_stats_handler(sandbox, req).await?)
+        }
         (&Method::POST, DIRECT_VOLUME_RESIZE_URL) => {
-            direct_volume_resize_handler(sandbox, req).await
+            full_response(direct_volume_resize_handler(sandbox, req).await?)
         }
-        (&Method::GET, METRICS_URL) => metrics_url_handler(sandbox, req).await,
-        (&Method::PUT, AGENT_POLICY_URL) => set_agent_policy_handler(sandbox, req).await,
-        _ => Ok(not_found(req).await),
-    }
+        (&Method::GET, METRICS_URL) => full_response(metrics_url_handler(sandbox, req).await?),
+        (&Method::PUT, AGENT_POLICY_URL) => {
+            full_response(set_agent_policy_handler(sandbox, req).await?)
+        }
+        (&Method::POST | &Method::DELETE, "/runtime/container-upper") => {
+            super::upper::export(sandbox, req).await
+        }
+        _ => full_response(not_found(req).await),
+    };
+    Ok(response)
 }
 
 // url not found

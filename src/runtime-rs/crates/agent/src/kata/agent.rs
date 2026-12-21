@@ -129,6 +129,11 @@ impl_agent!(
     reseed_random_dev | crate::ReseedRandomDevRequest | crate::Empty | None,
     set_guest_date_time | crate::SetGuestDateTimeRequest | crate::Empty | None,
     copy_file | crate::CopyFileRequest | crate::Empty | None,
+    export_container_upper
+        | crate::ExportContainerUpperRequest
+        | crate::ExportContainerUpperResponse
+        | Some(0),
+    remove_container_upper | crate::RemoveContainerUpperRequest | crate::Empty | None,
     get_oom_event | crate::Empty | crate::OomEventResponse | Some(0),
     get_ip_tables | crate::GetIPTablesRequest | crate::GetIPTablesResponse | None,
     set_ip_tables | crate::SetIPTablesRequest | crate::SetIPTablesResponse | None,

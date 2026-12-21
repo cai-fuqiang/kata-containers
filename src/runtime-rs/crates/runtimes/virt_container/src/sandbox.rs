@@ -2330,6 +2330,20 @@ impl Sandbox for VirtSandbox {
         self.agent.agent_sock().await
     }
 
+    async fn export_container_upper(
+        &self,
+        request: agent::ExportContainerUpperRequest,
+    ) -> Result<agent::ExportContainerUpperResponse> {
+        self.agent.export_container_upper(request).await
+    }
+
+    async fn remove_container_upper(
+        &self,
+        request: agent::RemoveContainerUpperRequest,
+    ) -> Result<agent::Empty> {
+        self.agent.remove_container_upper(request).await
+    }
+
     async fn uses_pod_upper(&self) -> bool {
         self.resource_manager.uses_pod_upper().await
     }

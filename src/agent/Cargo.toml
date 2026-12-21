@@ -89,6 +89,8 @@ vsock-exporter.workspace = true
 async-compression = { features = ["gzip", "tokio"], version = "0.4.22" }
 base64 = { workspace = true }
 sha2 = { workspace = true }
+tar.workspace = true
+xattr = "0.2.3"
 
 container-device-interface.workspace = true
 
