@@ -489,10 +489,12 @@ impl AgentService {
             sandbox.get_container(&cid).unwrap().destroy().await?;
         } else if !sandbox.container_mounts.contains_key(&cid)
             && !sandbox.cleaned_failed_creates.contains(&cid)
+            && !sandbox.removed_containers.contains(&cid)
         {
             return Err(anyhow!("Invalid container id"));
         }
         remove_container_resources(&mut sandbox, &cid).await?;
+        sandbox.removed_containers.insert(cid.clone());
         sandbox.cleaned_failed_creates.remove(&cid);
         Ok(())
     }
@@ -5071,7 +5073,7 @@ COMMIT
     }
 
     #[tokio::test]
-    async fn remove_container_accepts_completed_failed_create_rollback_only_once() {
+    async fn remove_container_retries_completed_cleanup_but_rejects_unknown_ids() {
         use kata_types::mount::StorageDevice;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -5126,11 +5128,10 @@ COMMIT
             .map_err(|error| format!("{error:?}"))
             .unwrap();
 
-        let repeated_error = agent_service
+        agent_service
             .remove_container(&mk_ttrpc_context(), req)
             .await
-            .unwrap_err();
-        assert!(format!("{repeated_error:?}").contains("Invalid container id"));
+            .unwrap();
 
         let unknown_error = agent_service
             .remove_container(

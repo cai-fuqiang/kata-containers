@@ -129,6 +129,8 @@ pub struct Sandbox {
     /// Failed-create IDs whose guest resources were fully rolled back.
     /// A successful RemoveContainer consumes this marker.
     pub cleaned_failed_creates: HashSet<String>,
+    /// Completed removals may be retried after a lost response.
+    pub removed_containers: HashSet<String>,
     /// dm-verity devices per container for cleanup
     pub container_verity_devices: HashMap<String, Vec<String>>,
     pub uevent_map: HashMap<String, Uevent>,
@@ -173,6 +175,7 @@ impl Sandbox {
             upper_exports: HashMap::new(),
             upper_export_root: PathBuf::from("/run/kata-containers/upper-exports"),
             cleaned_failed_creates: HashSet::new(),
+            removed_containers: HashSet::new(),
             container_verity_devices: HashMap::new(),
             uevent_map: HashMap::new(),
             uevent_watchers: Vec::new(),
