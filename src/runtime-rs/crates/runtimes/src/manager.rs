@@ -13,7 +13,7 @@ use common::{
         SandboxResponse, SandboxStatusInfo, StartSandboxInfo, TaskRequest, TaskResponse,
         DEFAULT_SHM_SIZE,
     },
-    RuntimeHandler, RuntimeInstance, Sandbox, SandboxNetworkEnv,
+    ContainerManager, RuntimeHandler, RuntimeInstance, Sandbox, SandboxNetworkEnv,
 };
 
 use containerd_shim_protos::events::task::{TaskCreate, TaskDelete, TaskStart};
@@ -70,6 +70,9 @@ use virt_container::{
 use wasm_container::WasmContainer;
 
 use crate::{shim_mgmt::server::MgmtServer, tracer::KataTracer};
+
+#[cfg(test)]
+mod delete_shutdown_tests;
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -375,6 +378,39 @@ pub enum CleanupOutcome {
     Skipped,
 }
 
+async fn continue_sandbox_shutdown_after_delete_error(
+    sandbox: &Arc<dyn Sandbox>,
+    cm: &Arc<dyn ContainerManager>,
+    process_id: &ContainerProcess,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if process_id.process_type != ProcessType::Container
+        || error.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<common::error::Error>(),
+                Some(common::error::Error::ContainerNotFound(_))
+            )
+        })
+    {
+        return error;
+    }
+
+    let request = common::types::ShutdownRequest {
+        container_id: process_id.container_id().to_string(),
+        is_now: false,
+    };
+    if !cm.need_shutdown_sandbox(&request).await {
+        return error;
+    }
+
+    match sandbox.shutdown().await {
+        Ok(()) => error,
+        Err(shutdown_error) => {
+            error.context(format!("sandbox shutdown also failed: {shutdown_error:#}"))
+        }
+    }
+}
+
 pub struct RuntimeHandlerManager {
     inner: Arc<RwLock<RuntimeHandlerManagerInner>>,
 }
@@ -585,13 +621,13 @@ impl RuntimeHandlerManager {
         spec: &mut oci::Spec,
         state: &spec::State,
         options: &Option<Vec<u8>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut inner: tokio::sync::RwLockWriteGuard<'_, RuntimeHandlerManagerInner> =
             self.inner.write().await;
 
         // return if runtime instance has init
         if inner.runtime_instance.is_some() {
-            return Ok(());
+            return Ok(false);
         }
 
         let mut dns: Vec<String> = vec![];
@@ -689,7 +725,8 @@ impl RuntimeHandlerManager {
             config_path: None,
         };
 
-        inner.try_init(sandbox_config, Some(spec), options).await
+        inner.try_init(sandbox_config, Some(spec), options).await?;
+        Ok(true)
     }
 
     //init the sandbox for the sandbox api
@@ -747,7 +784,8 @@ impl RuntimeHandlerManager {
                 annotations: spec.annotations().clone().unwrap_or_default(),
             };
 
-            self.task_init_runtime_instance(&mut spec, &state, &container_config.options)
+            let created_sandbox = self
+                .task_init_runtime_instance(&mut spec, &state, &container_config.options)
                 .await
                 .context("try init runtime instance")?;
             let instance = self
@@ -785,7 +823,21 @@ impl RuntimeHandlerManager {
             if let (Err(_), Err(e)) = (&created, &saved) {
                 warn!(sl!(), "failed to save the sandbox state: {:#}", e);
             }
-            let shim_pid = created.context("create container")?;
+            let shim_pid = match created {
+                Ok(pid) => pid,
+                Err(error) => {
+                    // A failed first create has no waiter to drive teardown.
+                    // An existing sandbox must survive another container's error.
+                    if created_sandbox {
+                        if let Err(cleanup_error) = instance.sandbox.shutdown().await {
+                            return Err(error).context(format!(
+                                "create container; sandbox shutdown also failed: {cleanup_error:#}"
+                            ));
+                        }
+                    }
+                    return Err(error).context("create container");
+                }
+            };
             saved.context("save the sandbox state")?;
 
             let container_manager = instance.container_manager.clone();
@@ -928,7 +980,18 @@ impl RuntimeHandlerManager {
                 Ok(TaskResponse::CloseProcessIO)
             }
             TaskRequest::DeleteProcess(process_id) => {
-                let resp = cm.delete_process(&process_id).await.context("do delete")?;
+                let resp = match cm.delete_process(&process_id).await.context("do delete") {
+                    Ok(resp) => resp,
+                    Err(error) => {
+                        return Err(continue_sandbox_shutdown_after_delete_error(
+                            &sandbox,
+                            &cm,
+                            &process_id,
+                            error,
+                        )
+                        .await);
+                    }
+                };
                 if process_id.process_type == ProcessType::Container {
                     let event = TaskDelete {
                         id: process_id.container_id().to_string(),

@@ -59,7 +59,10 @@ impl ContainerInner {
     }
 
     pub(crate) fn has_pending_cleanup(&self) -> bool {
-        !self.devices.is_empty() || !self.volumes.is_empty() || !self.rootfs.is_empty()
+        !self.removed_from_agent
+            || !self.devices.is_empty()
+            || !self.volumes.is_empty()
+            || !self.rootfs.is_empty()
     }
 
     fn container_id(&self) -> &str {
@@ -188,7 +191,7 @@ impl ContainerInner {
     pub(crate) async fn cleanup_container(
         &mut self,
         cid: &str,
-        force: bool,
+        _force: bool,
         device_manager: &RwLock<DeviceManager>,
     ) -> Result<()> {
         // wait until the container process
@@ -201,15 +204,16 @@ impl ContainerInner {
             let remove_request = agent::RemoveContainerRequest {
                 container_id: cid.to_string(),
             };
-            match self.agent.remove_container(remove_request).await {
-                Ok(_) => self.removed_from_agent = true,
-                // Still pending, so a retry for pending host resources removes it again.
-                Err(e) if force => warn!(
+            if let Err(error) = self.agent.remove_container(remove_request).await {
+                // Force may terminate a process, but it cannot prove guest storage
+                // has been removed. Retain owners for a later removal/cleanup retry.
+                warn!(
                     self.logger,
-                    "stop container: agent remove container failed: {}", e
-                ),
-                Err(e) => return Err(e),
+                    "stop container: agent remove container failed: {}", error
+                );
+                return Err(error).context("agent remove container");
             }
+            self.removed_from_agent = true;
         }
 
         // close the exit channel to wakeup wait service
@@ -858,11 +862,21 @@ mod tests {
         let volume = FakeResource::failing(1);
         inner.volumes = vec![volume.clone()];
 
+        // A failed guest removal retains the host resources for a later retry.
         assert!(inner
             .cleanup_container(CID, true, &device_manager)
             .await
             .is_err());
         assert_eq!(agent.removed.load(Ordering::SeqCst), 1);
+        assert_eq!(volume.cleanups(), 0);
+
+        // The guest removal succeeds, but the host volume cleanup still fails.
+        assert!(inner
+            .cleanup_container(CID, true, &device_manager)
+            .await
+            .is_err());
+        assert_eq!(agent.removed.load(Ordering::SeqCst), 2);
+        assert_eq!(volume.cleanups(), 1);
 
         inner
             .cleanup_container(CID, true, &device_manager)

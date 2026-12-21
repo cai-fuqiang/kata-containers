@@ -87,6 +87,7 @@ struct ResourceCleanupSteps {
     network: bool,
     cgroup: bool,
     bind_mounts: bool,
+    rootfs: bool,
     share_fs_daemon: bool,
     share_fs_mount: bool,
     swap: bool,
@@ -1174,6 +1175,20 @@ impl ResourceManagerInner {
                 .context("cleanup sandbox bindmounts")
             {
                 Ok(()) => steps.bind_mounts = true,
+                Err(e) => errors.push(e),
+            }
+        }
+
+        // The VMM has stopped. Release rootfs-owned lower shares before
+        // unmounting and removing their parent shared directory.
+        if !steps.rootfs {
+            match self
+                .rootfs_resource
+                .cleanup_on_sandbox()
+                .await
+                .context("cleanup rootfs after VMM exit")
+            {
+                Ok(()) => steps.rootfs = true,
                 Err(e) => errors.push(e),
             }
         }

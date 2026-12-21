@@ -16,7 +16,7 @@ pub mod vmm_instance;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use dbs_utils::net::MacAddr as DragonballMacAddr;
 use dragonball::api::v1::{
@@ -32,7 +32,7 @@ use crate::{DeviceType, Hypervisor, MemoryConfig, NetworkConfig, VcpuThreadIds};
 
 pub struct Dragonball {
     inner: Arc<RwLock<DragonballInner>>,
-    exit_waiter: Mutex<(mpsc::Receiver<i32>, i32)>,
+    exit_waiter: Mutex<(mpsc::Receiver<i32>, Option<i32>)>,
 }
 
 impl std::fmt::Debug for Dragonball {
@@ -53,7 +53,7 @@ impl Dragonball {
 
         Self {
             inner: Arc::new(RwLock::new(DragonballInner::new(exit_notify))),
-            exit_waiter: Mutex::new((exit_waiter, 0)),
+            exit_waiter: Mutex::new((exit_waiter, None)),
         }
     }
 
@@ -114,11 +114,17 @@ impl Hypervisor for Dragonball {
 
     async fn wait_vm(&self) -> Result<i32> {
         let mut waiter = self.exit_waiter.lock().await;
-        if let Some(exit_code) = waiter.0.recv().await {
-            waiter.1 = exit_code;
+        if let Some(exit_code) = waiter.1 {
+            return Ok(exit_code);
         }
 
-        Ok(waiter.1)
+        match waiter.0.recv().await {
+            Some(exit_code) => {
+                waiter.1 = Some(exit_code);
+                Ok(exit_code)
+            }
+            None => Err(anyhow!("vmm exit channel closed without an exit code")),
+        }
     }
 
     async fn pause_vm(&self) -> Result<()> {
@@ -266,7 +272,7 @@ impl Persist for Dragonball {
         let inner = DragonballInner::restore(exit_notify, hypervisor_state).await?;
         Ok(Self {
             inner: Arc::new(RwLock::new(inner)),
-            exit_waiter: Mutex::new((exit_waiter, 0)),
+            exit_waiter: Mutex::new((exit_waiter, None)),
         })
     }
 }
@@ -308,5 +314,41 @@ pub(crate) fn build_dragonball_network_config(
         }),
         use_shared_irq: nconfig.use_shared_irq,
         use_generic_irq: nconfig.use_generic_irq,
+    }
+}
+
+#[cfg(test)]
+mod wait_vm_tests {
+    use super::*;
+
+    fn dragonball_with_exit_channel() -> (Dragonball, mpsc::Sender<i32>) {
+        let (exit_notify, exit_waiter) = mpsc::channel(1);
+        (
+            Dragonball {
+                inner: Arc::new(RwLock::new(DragonballInner::new(exit_notify.clone()))),
+                exit_waiter: Mutex::new((exit_waiter, None)),
+            },
+            exit_notify,
+        )
+    }
+
+    #[tokio::test]
+    async fn closed_without_exit_code_is_unconfirmed() {
+        let (dragonball, _exit_notify) = dragonball_with_exit_channel();
+        dragonball.exit_waiter.lock().await.0.close();
+
+        let error = dragonball.wait_vm().await.unwrap_err();
+
+        assert!(error.to_string().contains("without an exit code"));
+    }
+
+    #[tokio::test]
+    async fn sent_exit_code_survives_channel_close_and_repeated_waits() {
+        let (dragonball, exit_notify) = dragonball_with_exit_channel();
+        exit_notify.send(23).await.unwrap();
+        drop(exit_notify);
+
+        assert_eq!(dragonball.wait_vm().await.unwrap(), 23);
+        assert_eq!(dragonball.wait_vm().await.unwrap(), 23);
     }
 }

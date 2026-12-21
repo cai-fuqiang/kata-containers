@@ -194,17 +194,20 @@ impl ContainerManager for VirtContainerManager {
                 let mut c = containers
                     .remove(container_id)
                     .ok_or_else(|| Error::ContainerNotFound(container_id.to_string()))?;
-                // Returning an error here blocks containerd from processing the exit
-                // and reaching sandbox teardown, so report the cleanup failure and continue.
-                if let Err(e) = c.finish_cleanup().await {
-                    error!(
-                        sl!(),
-                        "failed to finish cleanup of container {}: {:?}", container_id, e
-                    );
+
+                if let Err(error) = c.cleanup_storage().await {
+                    containers.insert(container_id.to_string(), c);
+                    return Err(error).context("delete container storage");
                 }
 
                 // A task that never started has no exit-driven cleanup to release its mounts.
-                let status = c.state_process(process).await.context("state process")?;
+                let status = match c.state_process(process).await {
+                    Ok(status) => status,
+                    Err(error) => {
+                        containers.insert(container_id.to_string(), c);
+                        return Err(error).context("state process");
+                    }
+                };
                 if status.status == ProcessStatus::Created {
                     if let Err(e) = c.cleanup().await {
                         warn!(
@@ -231,11 +234,15 @@ impl ContainerManager for VirtContainerManager {
                 };
                 if let Some(hooks) = c_spec.hooks().as_ref() {
                     let mut poststop_hook_states = HookStates::new();
-                    poststop_hook_states
-                        .execute_hooks(from_hooks(hooks.poststop()), Some(state))?;
+                    if let Err(error) = poststop_hook_states
+                        .execute_hooks(from_hooks(hooks.poststop()), Some(state))
+                    {
+                        containers.insert(container_id.to_string(), c);
+                        return Err(error).context("poststop hooks");
+                    }
                 }
 
-                c.state_process(process).await.context("state process")
+                Ok(status)
             }
             ProcessType::Exec => {
                 let containers = self.containers.read().await;

@@ -40,6 +40,15 @@ pub trait Rootfs: Send + Sync {
     async fn get_rootfs_mount(&self) -> Result<Vec<oci::Mount>>;
     async fn get_storage(&self) -> Option<Vec<Storage>>;
     async fn cleanup(&self, device_manager: &RwLock<DeviceManager>) -> Result<()>;
+
+    /// Release host resources after the sandbox's VMM has exited.
+    ///
+    /// ResourceManager historically did not clean rootfs at this boundary;
+    /// preserve that behavior unless a type explicitly owns host state.
+    async fn cleanup_on_sandbox(&self) -> Result<()> {
+        Ok(())
+    }
+
     async fn get_device_ids(&self) -> Result<Vec<String>>;
 }
 
@@ -181,6 +190,22 @@ impl RootFsResource {
                 rootfs_mounts.len()
             )),
         }
+    }
+
+    pub async fn cleanup_on_sandbox(&self) -> Result<()> {
+        let rootfs = self.inner.read().await.rootfs.clone();
+        let mut first_error = None;
+        for rootfs in rootfs {
+            if let Err(error) = rootfs.cleanup_on_sandbox().await {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub async fn dump(&self) {

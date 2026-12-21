@@ -533,7 +533,23 @@ impl Container {
             ProcessStatus::Unknown
         };
 
-        if is_term_signal && process_status == ProcessStatus::Stopped {
+        if is_term_signal
+            && process_status == ProcessStatus::Stopped
+            && container_process.exec_id.is_empty()
+        {
+            info!(
+                self.logger,
+                "process has already stopped, skip signal and continue storage cleanup";
+                "container" => &self.container_id.container_id,
+                "process" => ?container_process,
+                "signal" => signal
+            );
+            let device_manager = self.resource_manager.get_device_manager().await;
+            return inner
+                .stop_process(container_process, true, &device_manager)
+                .await
+                .context("cleanup stopped process");
+        } else if is_term_signal && process_status == ProcessStatus::Stopped {
             info!(
                 self.logger,
                 "process has already stopped, skipping signal";
@@ -639,23 +655,18 @@ impl Container {
         stopped
     }
 
-    pub async fn finish_cleanup(&self) -> Result<()> {
+    pub(crate) async fn cleanup_storage(&mut self) -> Result<()> {
         let mut inner = self.inner.write().await;
-        if inner.init_process.get_status().await != ProcessStatus::Stopped
-            || !inner.has_pending_cleanup()
-        {
+        if inner.init_process.get_status().await != ProcessStatus::Stopped {
+            // Preserve the previous successful delete behavior for a still-running
+            // container. Deletion of a stopped owner must finish its pending storage.
             return Ok(());
         }
-
         let device_manager = self.resource_manager.get_device_manager().await;
         inner
-            .cleanup_container(
-                self.container_id.container_id.as_str(),
-                true,
-                &device_manager,
-            )
+            .cleanup_container(&self.container_id.container_id, true, &device_manager)
             .await
-            .context("clean up container")
+            .context("cleanup stopped container storage")
     }
 
     async fn copy_termination_log(&self) {
