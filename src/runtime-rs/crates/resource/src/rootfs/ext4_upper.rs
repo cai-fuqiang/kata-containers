@@ -26,7 +26,7 @@ pub struct Ext4Upper {
 }
 
 impl Ext4Upper {
-    pub fn create(
+    pub(crate) fn create(
         template: &Path,
         root: &Path,
         sid: &str,
@@ -143,15 +143,22 @@ impl Ext4Upper {
         result
     }
 
+    pub fn create_for_sandbox(
+        template: &Path,
+        root: &Path,
+        sid: &str,
+        allow_copy: bool,
+    ) -> Result<Self> {
+        // The ownership marker remains stable while containers change.
+        Self::create(template, root, sid, "ext4-upper", allow_copy)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
-    pub fn mode(&self) -> &UpperCloneMode {
-        &self.mode
-    }
-
     /// Call only after device removal has completed or the owning VMM has exited.
     pub fn cleanup(&self) -> Result<()> {
+        debug!(sl!(), "cleaning ext4 upper"; "path" => self.path.display().to_string(), "mode" => format!("{:?}", self.mode));
         match fs::symlink_metadata(&self.path) {
             Ok(metadata) => {
                 ensure!(
@@ -216,7 +223,7 @@ mod tests {
         let src = template(root.path());
         let first = Ext4Upper::create(&src, root.path(), "sandbox", "one", true).unwrap();
         let second = Ext4Upper::create(&src, root.path(), "sandbox", "two", true).unwrap();
-        assert_eq!(first.mode(), &UpperCloneMode::Copy);
+        assert_eq!(&first.mode, &UpperCloneMode::Copy);
         assert_eq!(
             fs::metadata(first.path()).unwrap().permissions().mode() & 0o777,
             0o600
@@ -264,7 +271,7 @@ mod tests {
         let src = PathBuf::from(std::env::var("KATA_UPPER_TEST_TEMPLATE").unwrap());
         let instances = tempfile::tempdir_in(root).unwrap();
         let upper = Ext4Upper::create(&src, instances.path(), "s", "c", false).unwrap();
-        assert_eq!(upper.mode(), &UpperCloneMode::Reflink);
+        assert_eq!(&upper.mode, &UpperCloneMode::Reflink);
         assert_eq!(fs::read(&src).unwrap(), fs::read(upper.path()).unwrap());
         upper.cleanup().unwrap();
     }

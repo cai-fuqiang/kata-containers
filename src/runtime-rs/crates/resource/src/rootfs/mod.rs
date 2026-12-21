@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-mod nydus_rootfs;
+pub(crate) mod nydus_rootfs;
 mod share_fs_rootfs;
 use agent::Storage;
 use anyhow::{anyhow, Context, Result};
@@ -12,11 +12,12 @@ use async_trait::async_trait;
 use kata_types::mount::Mount;
 mod block_rootfs;
 mod erofs_rootfs;
-#[allow(dead_code)]
 mod ext4_upper;
+pub mod pod_upper;
 pub mod virtual_volume;
 
 use hypervisor::{device::device_manager::DeviceManager, Hypervisor};
+use pod_upper::PodUpper;
 use virtual_volume::{is_kata_virtual_volume, VirtualVolume};
 
 use std::{collections::HashMap, sync::Arc, vec::Vec};
@@ -81,6 +82,7 @@ impl RootFsResource {
         nydus_share_fs: &Option<Arc<dyn NydusShareFs>>,
         device_manager: &RwLock<DeviceManager>,
         h: &dyn Hypervisor,
+        pod_upper: Option<&Arc<PodUpper>>,
         sid: &str,
         cid: &str,
         root: &oci::Root,
@@ -88,6 +90,13 @@ impl RootFsResource {
         rootfs_mounts: &[Mount],
         annotations: &HashMap<String, String>,
     ) -> Result<Arc<dyn Rootfs>> {
+        if pod_upper.is_some() && requires_nydus_mount(sid, cid, rootfs_mounts) {
+            let types = rootfs_mounts
+                .iter()
+                .map(|mount| mount.fs_type.as_str())
+                .collect::<Vec<_>>();
+            anyhow::bail!("pod upper requires a Nydus rootfs mount, got {types:?}");
+        }
         match rootfs_mounts {
             // if rootfs_mounts is empty
             [] => {
@@ -151,19 +160,37 @@ impl RootFsResource {
                 } else if let Some(share_fs) = share_fs {
                     // handle nydus rootfs (unified implementation for both inline and standalone modes)
                     let share_rootfs: Arc<dyn Rootfs> = if layer.fs_type == NYDUS_ROOTFS_TYPE {
-                        Arc::new(
-                            nydus_rootfs::NydusRootfs::new(
-                                device_manager,
-                                share_fs,
-                                nydus_share_fs,
-                                h,
-                                sid,
-                                cid,
-                                layer,
+                        if let Some(upper) = pod_upper.filter(|_| sid != cid) {
+                            upper
+                                .container_rootfs(device_manager, h, cid, layer)
+                                .await
+                                .context("new pod ext4-upper rootfs")?
+                        } else {
+                            let config = h.hypervisor_config().await;
+                            if config.ext4_upper_template.is_empty()
+                                != config.ext4_upper_dir.is_empty()
+                                && crate::share_fs::is_inline_virtiofs(
+                                    &config.shared_fs.shared_fs.unwrap_or_default(),
+                                )
+                            {
+                                anyhow::bail!(
+                                    "ext4_upper_template and ext4_upper_dir must be configured together"
+                                );
+                            }
+                            Arc::new(
+                                nydus_rootfs::NydusRootfs::new(
+                                    device_manager,
+                                    share_fs,
+                                    nydus_share_fs,
+                                    h,
+                                    sid,
+                                    cid,
+                                    layer,
+                                )
+                                .await
+                                .context("new nydus rootfs")?,
                             )
-                            .await
-                            .context("new nydus rootfs")?,
-                        )
+                        }
                     }
                     // handle sharefs rootfs
                     else {
@@ -182,7 +209,13 @@ impl RootFsResource {
                 } else {
                     Err(anyhow!("unsupported rootfs {:?}", layer))
                 }?;
-                inner.rootfs.push(rootfs.clone());
+                if !inner
+                    .rootfs
+                    .iter()
+                    .any(|registered| Arc::ptr_eq(registered, &rootfs))
+                {
+                    inner.rootfs.push(rootfs.clone());
+                }
                 Ok(rootfs)
             }
             _ => Err(anyhow!(
@@ -221,6 +254,10 @@ impl RootFsResource {
     }
 }
 
+fn requires_nydus_mount(sid: &str, cid: &str, rootfs_mounts: &[Mount]) -> bool {
+    sid != cid && !matches!(rootfs_mounts, [layer] if layer.fs_type == NYDUS_ROOTFS_TYPE)
+}
+
 fn is_single_layer_rootfs(rootfs_mounts: &[Mount]) -> bool {
     rootfs_mounts.len() == 1
 }
@@ -230,4 +267,23 @@ pub fn is_guest_pull_volume(
     m: &kata_types::mount::Mount,
 ) -> bool {
     share_fs.is_none() && is_kata_virtual_volume(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_container_keeps_the_existing_rootfs_path() {
+        let mount = Mount {
+            fs_type: "overlay".into(),
+            ..Default::default()
+        };
+        assert!(!requires_nydus_mount(
+            "sid",
+            "sid",
+            std::slice::from_ref(&mount)
+        ));
+        assert!(requires_nydus_mount("sid", "container", &[mount]));
+    }
 }

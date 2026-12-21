@@ -18,6 +18,8 @@ pub use nydus::nydus_client::NydusClient;
 pub use nydus::nydus_daemon::{Nydusd, NydusdConfig};
 mod utils;
 use tokio::sync::Mutex;
+#[cfg(test)]
+pub(crate) use utils::get_host_ro_shared_path;
 pub use utils::{
     do_get_guest_path, do_get_guest_share_path, do_get_host_path, get_host_rw_shared_path,
 };
@@ -43,6 +45,12 @@ use crate::share_fs::share_virtio_fs_nydus::ShareVirtioFsNydus;
 const VIRTIO_FS: &str = "virtio-fs";
 pub const VIRTIO_FS_NYDUS: &str = "virtio-fs-nydus";
 const INLINE_VIRTIO_FS: &str = "inline-virtio-fs";
+
+/// Whether the configured shared filesystem uses the inline virtio-fs device
+/// (which lets Dragonball serve a built-in Nydus RAFS lower).
+pub fn is_inline_virtiofs(shared_fs: &str) -> bool {
+    shared_fs == INLINE_VIRTIO_FS
+}
 
 const DEFAULT_KATA_HOST_SHARED_DIR: &str = "/run/kata-containers/shared/sandboxes/";
 

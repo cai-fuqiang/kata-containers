@@ -1779,6 +1779,13 @@ impl Sandbox for VirtSandbox {
     /// This function is responsible for creating and starting a VM sandbox from a predefined template,
     /// serving as the core implementation of the template mechanism.
     async fn start_template(&self) -> Result<()> {
+        let config = self.hypervisor.hypervisor_config().await;
+        if resource::share_fs::is_inline_virtiofs(
+            &config.shared_fs.shared_fs.clone().unwrap_or_default(),
+        ) && (!config.ext4_upper_template.is_empty() || !config.ext4_upper_dir.is_empty())
+        {
+            return Err(anyhow!("pod ext4 uppers require a cold-boot sandbox"));
+        }
         info!(sl!(), "sandbox::start_template()"; "sandbox:" => format!("{:?}", self));
         let id = &self.sid;
 
@@ -2321,6 +2328,10 @@ impl Sandbox for VirtSandbox {
 
     async fn agent_sock(&self) -> Result<String> {
         self.agent.agent_sock().await
+    }
+
+    async fn uses_pod_upper(&self) -> bool {
+        self.resource_manager.uses_pod_upper().await
     }
 
     async fn direct_volume_stats(&self, volume_guest_path: &str) -> Result<String> {

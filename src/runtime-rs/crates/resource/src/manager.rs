@@ -226,6 +226,10 @@ impl ResourceManager {
             .await
     }
 
+    pub async fn uses_pod_upper(&self) -> bool {
+        self.inner.read().await.pod_upper.is_some()
+    }
+
     /// Record the host artifacts creating a container from `spec` will make,
     /// before any of them exists. Returns the record generation a save would
     /// cover, or 0 when nothing waits for one.

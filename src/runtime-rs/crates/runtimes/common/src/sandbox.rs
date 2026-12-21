@@ -82,6 +82,10 @@ pub trait Sandbox: Send + Sync {
 
     // set agent policy
     async fn set_policy(&self, policy: &str) -> Result<()>;
+
+    async fn uses_pod_upper(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

@@ -49,7 +49,7 @@ use crate::{
     manager::ManagerArgs,
     network::{self, dan_config_path, Network, NetworkConfig, NetworkWithNetNsConfig},
     resource_persist::ResourceState,
-    rootfs::{RootFsResource, Rootfs},
+    rootfs::{pod_upper::PodUpper, RootFsResource, Rootfs},
     share_fs::{self, sandbox_bind_mounts::SandboxBindMounts, NydusShareFs, ShareFs},
     volume::{utils::is_block_device_readonly, Volume, VolumeResource},
     ResourceConfig, ResourceUpdateOp,
@@ -61,6 +61,7 @@ pub(crate) struct ResourceManagerInner {
     agent: Arc<dyn Agent>,
     hypervisor: Arc<dyn Hypervisor>,
     device_manager: Arc<RwLock<DeviceManager>>,
+    pub(crate) pod_upper: Option<Arc<PodUpper>>,
     network: Option<Arc<dyn Network>>,
     /// Whether the registered network's endpoints were attached. A created
     /// network is registered before its attach so a save can record it, and
@@ -88,6 +89,7 @@ struct ResourceCleanupSteps {
     cgroup: bool,
     bind_mounts: bool,
     rootfs: bool,
+    pod_upper: bool,
     share_fs_daemon: bool,
     share_fs_mount: bool,
     swap: bool,
@@ -177,6 +179,7 @@ impl ResourceManagerInner {
             agent,
             hypervisor,
             device_manager,
+            pod_upper: None,
             network: None,
             network_applied: false,
             share_fs: None,
@@ -287,6 +290,29 @@ impl ResourceManagerInner {
             };
         }
 
+        let config = self.hypervisor.hypervisor_config().await;
+        let has_template = !config.ext4_upper_template.is_empty();
+        let has_dir = !config.ext4_upper_dir.is_empty();
+        if has_template != has_dir {
+            anyhow::bail!("ext4_upper_template and ext4_upper_dir must be configured together");
+        }
+        if has_template && has_dir {
+            let shared_fs = config.shared_fs.shared_fs.clone().unwrap_or_default();
+            if !share_fs::is_inline_virtiofs(&shared_fs) {
+                anyhow::bail!(
+                    "pod ext4 uppers require inline-virtio-fs (Dragonball built-in nydus), got {shared_fs:?}"
+                );
+            }
+            let upper = crate::rootfs::pod_upper::prepare_pod_upper(
+                &self.device_manager,
+                &self.sid,
+                &config,
+            )
+            .await?;
+            // Clone the backing file before boot without changing boot-disk
+            // order. Attach the shared device after the VM and agent are ready.
+            self.pod_upper = Some(upper.clone());
+        }
         Ok(())
     }
 
@@ -485,6 +511,10 @@ impl ResourceManagerInner {
             swap.update().await;
         }
 
+        if let Some(upper) = &self.pod_upper {
+            upper.attach().await?;
+        }
+
         Ok(())
     }
 
@@ -537,6 +567,9 @@ impl ResourceManagerInner {
 
     pub async fn get_storage_for_sandbox(&self, shm_size: u64) -> Result<Vec<Storage>> {
         let mut storages = vec![];
+        if let Some(upper) = &self.pod_upper {
+            storages.push(upper.get_storage().await?);
+        }
         if let Some(d) = self.share_fs.as_ref() {
             let mut s = d.get_storages().await.context("get storage")?;
             storages.append(&mut s);
@@ -589,6 +622,7 @@ impl ResourceManagerInner {
                 &self.nydus_share_fs,
                 self.device_manager.as_ref(),
                 self.hypervisor.as_ref(),
+                self.pod_upper.as_ref(),
                 &self.sid,
                 cid,
                 root,
@@ -1193,6 +1227,21 @@ impl ResourceManagerInner {
             }
         }
 
+        if !steps.pod_upper {
+            if let Some(upper) = &self.pod_upper {
+                match upper
+                    .cleanup(true)
+                    .await
+                    .context("cleanup pod upper after VMM exit")
+                {
+                    Ok(()) => steps.pod_upper = true,
+                    Err(e) => errors.push(e),
+                }
+            } else {
+                steps.pod_upper = true;
+            }
+        }
+
         // stop share fs daemon (e.g., virtiofsd, nydusd) before cleaning up mount
         if !steps.share_fs_daemon {
             if let Some(share_fs) = &self.share_fs {
@@ -1401,6 +1450,7 @@ impl Persist for ResourceManagerInner {
             agent: resource_args.agent,
             hypervisor: resource_args.hypervisor,
             device_manager,
+            pod_upper: None,
             // The endpoints the state recorded, for cleanup to bind
             // passed-through devices back to their host drivers and remove
             // the TAPs of endpoints that were never attached.
