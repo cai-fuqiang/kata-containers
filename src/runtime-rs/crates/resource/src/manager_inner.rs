@@ -567,12 +567,12 @@ impl ResourceManagerInner {
 
     pub async fn get_storage_for_sandbox(&self, shm_size: u64) -> Result<Vec<Storage>> {
         let mut storages = vec![];
-        if let Some(upper) = &self.pod_upper {
-            storages.push(upper.get_storage().await?);
-        }
         if let Some(d) = self.share_fs.as_ref() {
             let mut s = d.get_storages().await.context("get storage")?;
             storages.append(&mut s);
+        }
+        if let Some(upper) = &self.pod_upper {
+            storages.push(upper.get_storage().await?);
         }
 
         let shm_size_option = format!("size={shm_size}");
