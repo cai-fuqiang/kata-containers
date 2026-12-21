@@ -72,36 +72,31 @@ pub(crate) async fn prepare_virtiofs(
     Ok(())
 }
 
+fn passthrough_share_config(host_ro_shared_path: &Path, rw_source: &Path) -> ShareFsConfig {
+    ShareFsConfig {
+        host_shared_path: host_ro_shared_path.display().to_string(),
+        mount_config: Some(ShareFsMountConfig {
+            source: rw_source.display().to_string(),
+            fstype: ShareFsMountType::PASSTHROUGH,
+            mount_point: format!("/{PASSTHROUGH_FS_DIR}"),
+            config: None,
+            tag: String::from(MOUNT_GUEST_TAG),
+            op: ShareFsMountOperation::Mount,
+            prefetch_list_path: None,
+        }),
+        ..Default::default()
+    }
+}
+
 pub(crate) async fn setup_inline_virtiofs(d: &RwLock<DeviceManager>, id: &str) -> Result<()> {
     // - source is the absolute path of PASSTHROUGH_FS_DIR on host, e.g.
     //   /run/kata-containers/shared/sandboxes/<sid>/passthrough
     // - mount point is the path relative to KATA_GUEST_SHARE_DIR in guest
-    let mnt = format!("/{PASSTHROUGH_FS_DIR}");
-
     let rw_source = utils::get_host_rw_shared_path(id).join(PASSTHROUGH_FS_DIR);
     utils::ensure_dir_exist(&rw_source).context("ensure directory exist")?;
 
     let host_ro_shared_path = utils::get_host_ro_shared_path(id);
-    let source = host_ro_shared_path
-        .join(PASSTHROUGH_FS_DIR)
-        .display()
-        .to_string();
-
-    let virtiofs_mount = ShareFsMountConfig {
-        source: source.clone(),
-        fstype: ShareFsMountType::PASSTHROUGH,
-        mount_point: mnt,
-        config: None,
-        tag: String::from(MOUNT_GUEST_TAG),
-        op: ShareFsMountOperation::Mount,
-        prefetch_list_path: None,
-    };
-
-    let sharefs_config = ShareFsConfig {
-        host_shared_path: host_ro_shared_path.display().to_string(),
-        mount_config: Some(virtiofs_mount),
-        ..Default::default()
-    };
+    let sharefs_config = passthrough_share_config(&host_ro_shared_path, &rw_source);
 
     // update virtio-fs device with ShareFsMountConfig
     do_update_device(d, &DeviceConfig::ShareFsCfg(sharefs_config))
@@ -147,4 +142,20 @@ pub async fn rafs_mount(
         .with_context(|| format!("fail to attach rafs {rafs_meta:?}"))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passthrough_mount_uses_prepared_writable_source() {
+        let config =
+            passthrough_share_config(Path::new("/shared/ro"), Path::new("/shared/rw/passthrough"));
+        assert_eq!(config.host_shared_path, "/shared/ro");
+        assert_eq!(
+            config.mount_config.unwrap().source,
+            "/shared/rw/passthrough"
+        );
+    }
 }
