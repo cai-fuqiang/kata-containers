@@ -348,7 +348,8 @@ impl AgentService {
             Some(req.container_id),
             is_pod_sandbox,
         )
-        .await?;
+        .await?
+        .mounts;
 
         // Handle sealed secrets after storage is mounted
         cdh_handler_sealed_secrets(&mut oci)
@@ -357,6 +358,7 @@ impl AgentService {
 
         let mut s = self.sandbox.lock().await;
         s.container_mounts.insert(cid.clone(), m);
+        s.cleaned_failed_creates.remove(&cid);
 
         if use_sandbox_pidns {
             s.ensure_shared_pidns().await?;
@@ -423,11 +425,16 @@ impl AgentService {
         // to ensure no resources are leaked.
         if let Err(err) = ctr.start(p).await {
             error!(sl(), "failed to start container: {:?}", err);
-            if let Err(e) = ctr.destroy().await {
+            let destroy_result = ctr.destroy().await;
+            if let Err(e) = &destroy_result {
                 error!(sl(), "failed to destroy container: {:?}", e);
             }
-            if let Err(e) = remove_container_resources(&mut s, &cid).await {
+            let cleanup_result = remove_container_resources(&mut s, &cid).await;
+            if let Err(e) = &cleanup_result {
                 error!(sl(), "failed to remove container resources: {:?}", e);
+            }
+            if destroy_result.is_err() && cleanup_result.is_ok() {
+                s.cleaned_failed_creates.remove(&cid);
             }
             return Err(err);
         }
@@ -476,18 +483,15 @@ impl AgentService {
 
         let mut sandbox = self.sandbox.lock().await;
         sandbox.bind_watcher.remove_container(&cid).await;
-        // Creation can fail before registration but after recording guest resources.
-        // Repeated removal must also tolerate an already removed container.
-        if let Some(container) = sandbox.get_container(&cid) {
-            container.destroy().await?;
-        } else {
-            warn!(
-                sl(),
-                "container is not registered, cleaning up remaining resources";
-                "container_id" => &cid,
-            );
+        if sandbox.containers.contains_key(&cid) {
+            sandbox.get_container(&cid).unwrap().destroy().await?;
+        } else if !sandbox.container_mounts.contains_key(&cid)
+            && !sandbox.cleaned_failed_creates.contains(&cid)
+        {
+            return Err(anyhow!("Invalid container id"));
         }
         remove_container_resources(&mut sandbox, &cid).await?;
+        sandbox.cleaned_failed_creates.remove(&cid);
         Ok(())
     }
 
@@ -1569,7 +1573,8 @@ impl agent_ttrpc::AgentService for AgentService {
 
         let m = add_storages(sl(), req.storages.clone(), &self.sandbox, None, false)
             .await
-            .map_ttrpc_err(same)?;
+            .map_ttrpc_err(same)?
+            .mounts;
         self.sandbox.lock().await.mounts = m;
 
         // Scan guest hooks upon creating new sandbox and append
@@ -2192,44 +2197,86 @@ fn update_container_namespaces(
     Ok(())
 }
 
-async fn remove_container_resources(sandbox: &mut Sandbox, cid: &str) -> Result<()> {
-    let mut cmounts: Vec<String> = vec![];
-
-    // Find the sandbox storage used by this container
-    let mounts = sandbox.container_mounts.get(cid);
-    if let Some(mounts) = mounts {
-        for m in mounts.iter() {
-            if sandbox.storages.contains_key(m) {
-                cmounts.push(m.to_string());
+pub(crate) async fn remove_container_resources(sandbox: &mut Sandbox, cid: &str) -> Result<()> {
+    let cleaned_candidate =
+        !sandbox.containers.contains_key(cid) && sandbox.container_mounts.contains_key(cid);
+    let cmounts = sandbox
+        .container_mounts
+        .get(cid)
+        .cloned()
+        .unwrap_or_default();
+    let mut remaining_mounts = cmounts.clone();
+    let mut errors = Vec::new();
+    for m in cmounts.iter().rev() {
+        let request_key = sandbox.storage_key_for_mount(m).to_string();
+        if !sandbox.storages.contains_key(&request_key) {
+            let err = anyhow!(
+                "storage mount {} for container {} has no request-key storage entry",
+                m,
+                cid
+            );
+            error!(
+                sl(),
+                "failed to resolve storage for container {}, error: {:?}", cid, err
+            );
+            errors.push(err);
+            break;
+        }
+        match sandbox.remove_sandbox_storage(m).await {
+            Ok(_) => {
+                if let Some(index) = remaining_mounts.iter().rposition(|path| path == m) {
+                    remaining_mounts.remove(index);
+                }
+            }
+            Err(err) => {
+                error!(
+                    sl(),
+                    "failed to unset_and_remove_sandbox_storage for container {}, error: {:?}",
+                    cid,
+                    err
+                );
+                errors.push(err);
+                break;
             }
         }
     }
 
-    for m in cmounts.iter() {
-        if let Err(err) = sandbox.remove_sandbox_storage(m).await {
-            error!(
-                sl(),
-                "failed to unset_and_remove_sandbox_storage for container {}, error: {:?}",
-                cid,
-                err
-            );
-        }
+    if remaining_mounts.is_empty() {
+        sandbox.container_mounts.remove(cid);
+    } else {
+        sandbox
+            .container_mounts
+            .insert(cid.to_string(), remaining_mounts);
     }
-
-    // Cleanup dm-verity devices for this container (after all mounts are unmounted)
-    if let Some(verity_devices) = sandbox.container_verity_devices.remove(cid) {
-        #[cfg(feature = "devicemapper")]
-        if !verity_devices.is_empty() {
-            cleanup_dmverity_devices(&verity_devices, &sandbox.logger);
-        }
-        let _ = verity_devices;
-    }
-
-    sandbox.container_mounts.remove(cid);
     sandbox.containers.remove(cid);
     // Remove any host -> guest mappings for this container
     sandbox.pcimap.remove(cid);
-    Ok(())
+
+    // Cleanup dm-verity devices for this container (after all mounts are unmounted)
+    if errors.is_empty() {
+        if let Some(verity_devices) = sandbox.container_verity_devices.remove(cid) {
+            #[cfg(feature = "devicemapper")]
+            if !verity_devices.is_empty() {
+                cleanup_dmverity_devices(&verity_devices, &sandbox.logger);
+            }
+            let _ = verity_devices;
+        }
+    }
+
+    if errors.is_empty() && cleaned_candidate {
+        sandbox.cleaned_failed_creates.insert(cid.to_string());
+    } else {
+        sandbox.cleaned_failed_creates.remove(cid);
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "failed to clear all storage resources for container {}: {:?}",
+            cid,
+            errors
+        ))
+    }
 }
 
 fn append_guest_hooks(s: &Sandbox, oci: &mut Spec) -> Result<()> {
@@ -2817,6 +2864,7 @@ mod tests {
         LinuxNamespaceBuilder, LinuxResourcesBuilder, SpecBuilder,
     };
     use oci_spec::runtime::{LinuxNamespaceType, Root};
+    use protocols::agent::Storage;
     use serial_test::serial;
     use tempfile::{tempdir, TempDir};
     use test_utils::{assert_result, skip_if_not_root};
@@ -4570,5 +4618,485 @@ COMMIT
         release.store(true, Ordering::SeqCst);
         let res = handle.await.unwrap();
         assert!(res.is_ok(), "stats_container returned error: {:?}", res);
+    }
+
+    fn rpc_fixture() -> (TempDir, Arc<Mutex<Sandbox>>, AgentService) {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let tempdir = tempdir().unwrap();
+        let agent_service = AgentService {
+            sandbox: sandbox.clone(),
+            init_mode: true,
+            oma: None,
+        };
+        (tempdir, sandbox, agent_service)
+    }
+
+    fn rpc_overlay_storage(root: &std::path::Path, name: &str, shared: bool) -> Storage {
+        let storage_root = root.join(name);
+        let lower = storage_root.join("lower");
+        let upper = storage_root.join("upper");
+        let work = storage_root.join("work");
+        let mount_point = storage_root.join("merged");
+        std::fs::create_dir_all(&lower).unwrap();
+        std::fs::create_dir_all(&upper).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&mount_point).unwrap();
+        Storage {
+            driver: "overlayfs".into(),
+            source: "overlay".into(),
+            fstype: "overlay".into(),
+            options: vec![
+                format!("lowerdir={}", lower.display()),
+                format!("upperdir={}", upper.display()),
+                format!("workdir={}", work.display()),
+            ],
+            mount_point: mount_point.to_string_lossy().into_owned(),
+            shared,
+            ..Default::default()
+        }
+    }
+
+    fn create_reaching_bundle_mount(
+        cid: &str,
+        storages: Vec<Storage>,
+    ) -> protocols::agent::CreateContainerRequest {
+        let spec = SpecBuilder::default()
+            .linux(LinuxBuilder::default().build().unwrap())
+            .build()
+            .unwrap();
+        protocols::agent::CreateContainerRequest {
+            container_id: cid.into(),
+            storages,
+            OCI: MessageField::some(spec.into()),
+            ..Default::default()
+        }
+    }
+
+    async fn public_add(
+        service: &AgentService,
+        cid: &str,
+        storages: Vec<Storage>,
+    ) -> ttrpc::Result<Empty> {
+        let result =
+            crate::storage::add_storages(sl(), storages, &service.sandbox, Some(cid.into()), false)
+                .await
+                .map_err(|error| ttrpc_error(ttrpc::Code::INTERNAL, error))?;
+        service
+            .sandbox
+            .lock()
+            .await
+            .container_mounts
+            .entry(cid.to_string())
+            .or_default()
+            .extend(result.new_mounts);
+        Ok(Empty::new())
+    }
+
+    async fn public_remove(service: &AgentService, cid: &str) -> ttrpc::Result<Empty> {
+        service
+            .remove_container(
+                &mk_ttrpc_context(),
+                protocols::agent::RemoveContainerRequest {
+                    container_id: cid.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+    }
+
+    async fn storage_ref_count(sandbox: &Arc<Mutex<Sandbox>>, path: &str) -> Option<u32> {
+        let guard = sandbox.lock().await;
+        match guard.storages.get(path) {
+            Some(state) => Some(state.ref_count().await),
+            None => None,
+        }
+    }
+
+    async fn create_mismatch_preserves_pending_owner(shared: [bool; 2], different: bool) {
+        let (_root_dir, sandbox, service) = rpc_fixture();
+        let root = _root_dir.path();
+        let cid = if different {
+            "different-pending"
+        } else {
+            "truncated-pending"
+        };
+        let old = [
+            rpc_overlay_storage(root, "old-0", shared[0]),
+            rpc_overlay_storage(root, "old-1", shared[1]),
+        ];
+        public_add(&service, cid, old.to_vec()).await.unwrap();
+        let old_mounts = old
+            .iter()
+            .map(|storage| storage.mount_point.clone())
+            .collect::<Vec<_>>();
+
+        let (requested, new_request_key) = if different {
+            let new = rpc_overlay_storage(root, "new", false);
+            let key = new.mount_point.clone();
+            (vec![new], Some(key))
+        } else {
+            (vec![old[0].clone()], None)
+        };
+        let result = service
+            .create_container(
+                &mk_ttrpc_context(),
+                create_reaching_bundle_mount(cid, requested),
+            )
+            .await;
+        assert!(result.is_err());
+
+        let guard = sandbox.lock().await;
+        assert_eq!(guard.container_mounts.get(cid), Some(&old_mounts));
+        drop(guard);
+        assert_eq!(
+            storage_ref_count(&sandbox, &old[0].mount_point).await,
+            Some(1)
+        );
+        assert_eq!(
+            storage_ref_count(&sandbox, &old[1].mount_point).await,
+            Some(1)
+        );
+        if let Some(path) = new_request_key {
+            assert_eq!(storage_ref_count(&sandbox, &path).await, None);
+        }
+
+        public_remove(&service, cid).await.unwrap();
+        let expected_shared_ref = if shared[0] { Some(1) } else { None };
+        assert_eq!(
+            storage_ref_count(&sandbox, &old[0].mount_point).await,
+            expected_shared_ref
+        );
+        assert_eq!(storage_ref_count(&sandbox, &old[1].mount_point).await, None);
+        assert!(!sandbox.lock().await.container_mounts.contains_key(cid));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn create_rejects_truncated_pending_owner_through_rpc() {
+        skip_if_not_root!();
+        create_mismatch_preserves_pending_owner([false, false], false).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn create_rejects_different_pending_owner_through_rpc() {
+        skip_if_not_root!();
+        create_mismatch_preserves_pending_owner([false, false], true).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn create_rejects_mismatched_shared_mixed_owner_through_rpc() {
+        skip_if_not_root!();
+        create_mismatch_preserves_pending_owner([true, false], false).await;
+        create_mismatch_preserves_pending_owner([true, false], true).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn create_extends_complete_pending_owner_and_remove_retries_through_rpc() {
+        skip_if_not_root!();
+        let (root_dir, sandbox, service) = rpc_fixture();
+        let root = root_dir.path();
+        let cid = "complete-pending-extension";
+        let old = [
+            rpc_overlay_storage(root, "old-0", true),
+            rpc_overlay_storage(root, "old-1", false),
+        ];
+        public_add(&service, cid, old.to_vec()).await.unwrap();
+        let new = rpc_overlay_storage(root, "new", false);
+        let mut requested = old.to_vec();
+        requested.push(new.clone());
+
+        let result = service
+            .create_container(
+                &mk_ttrpc_context(),
+                create_reaching_bundle_mount(cid, requested),
+            )
+            .await;
+        let error = result.unwrap_err();
+        let message = format!("{error:?}");
+        assert!(
+            message.contains(CONTAINER_BASE) && message.contains("rootfs"),
+            "{}",
+            message
+        );
+        let expected_mounts = old
+            .iter()
+            .chain([&new])
+            .map(|storage| storage.mount_point.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sandbox.lock().await.container_mounts.get(cid),
+            Some(&expected_mounts)
+        );
+        for storage in old.iter().chain([&new]) {
+            assert_eq!(
+                storage_ref_count(&sandbox, &storage.mount_point).await,
+                Some(1)
+            );
+        }
+
+        let old_dir = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&new.mount_point).unwrap();
+        let failed_remove = public_remove(&service, cid).await;
+        std::env::set_current_dir(old_dir).unwrap();
+        assert!(failed_remove.is_err());
+        assert_eq!(
+            sandbox.lock().await.container_mounts.get(cid),
+            Some(&expected_mounts)
+        );
+        assert_eq!(storage_ref_count(&sandbox, &new.mount_point).await, Some(1));
+
+        public_remove(&service, cid).await.unwrap();
+        assert_eq!(
+            storage_ref_count(&sandbox, &old[0].mount_point).await,
+            Some(1)
+        );
+        assert_eq!(storage_ref_count(&sandbox, &old[1].mount_point).await, None);
+        assert_eq!(storage_ref_count(&sandbox, &new.mount_point).await, None);
+        assert!(!sandbox.lock().await.container_mounts.contains_key(cid));
+    }
+
+    async fn reused_add_removes_once_after_cleanup_retry(inject_cleanup_failure: bool) {
+        let (_root_dir, sandbox, service) = rpc_fixture();
+        let cid = if inject_cleanup_failure {
+            "reused-add-retry"
+        } else {
+            "reused-add"
+        };
+        let storage = rpc_overlay_storage(_root_dir.path(), "merged", false);
+        public_add(&service, cid, vec![storage.clone()])
+            .await
+            .unwrap();
+        public_add(&service, cid, vec![storage.clone()])
+            .await
+            .unwrap();
+        let actual_mounts = sandbox.lock().await.container_mounts.get(cid).cloned();
+        assert_eq!(
+            storage_ref_count(&sandbox, &storage.mount_point).await,
+            Some(1)
+        );
+
+        let mut first_remove = None;
+        if inject_cleanup_failure {
+            let old_dir = std::env::current_dir().unwrap();
+            std::env::set_current_dir(&storage.mount_point).unwrap();
+            first_remove = Some(public_remove(&service, cid).await);
+            std::env::set_current_dir(old_dir).unwrap();
+        }
+        let retried_remove = public_remove(&service, cid).await;
+
+        assert_eq!(actual_mounts, Some(vec![storage.mount_point.clone()]));
+        if let Some(result) = first_remove {
+            assert!(result.is_err());
+        }
+        retried_remove.unwrap();
+        assert_eq!(
+            storage_ref_count(&sandbox, &storage.mount_point).await,
+            None
+        );
+        assert!(!sandbox.lock().await.container_mounts.contains_key(cid));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn add_reused_pending_mount_removes_once_through_rpc() {
+        skip_if_not_root!();
+        reused_add_removes_once_after_cleanup_retry(false).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn add_reused_pending_mount_cleanup_failure_retries_through_rpc() {
+        skip_if_not_root!();
+        reused_add_removes_once_after_cleanup_retry(true).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn add_active_container_keeps_legacy_reference_records_through_rpc() {
+        skip_if_not_root!();
+        let (_root_dir, sandbox, service) = rpc_fixture();
+        let cid = "active-legacy-add";
+        {
+            let (mut container, _root) = create_linuxcontainer();
+            container.id = cid.into();
+            sandbox.lock().await.add_container(container);
+        }
+        let storage = rpc_overlay_storage(_root_dir.path(), "merged", false);
+        public_add(&service, cid, vec![storage.clone()])
+            .await
+            .unwrap();
+        public_add(&service, cid, vec![storage.clone()])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            storage_ref_count(&sandbox, &storage.mount_point).await,
+            Some(2)
+        );
+        let mounts = sandbox.lock().await.container_mounts.get(cid).cloned();
+        assert_eq!(
+            mounts,
+            Some(vec![
+                storage.mount_point.clone(),
+                storage.mount_point.clone()
+            ])
+        );
+        let mut guard = sandbox.lock().await;
+        guard
+            .remove_sandbox_storage(&storage.mount_point)
+            .await
+            .unwrap();
+        guard
+            .remove_sandbox_storage(&storage.mount_point)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_container_retries_pending_storage_after_container_is_gone() {
+        use kata_types::mount::StorageDevice;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct RetryDevice {
+            fail: AtomicBool,
+            calls: AtomicUsize,
+        }
+
+        impl StorageDevice for RetryDevice {
+            fn path(&self) -> Option<&str> {
+                Some("/retry-pending")
+            }
+
+            fn cleanup(&self) -> Result<()> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                if self.fail.load(Ordering::Relaxed) {
+                    return Err(anyhow!("injected pending cleanup failure"));
+                }
+                Ok(())
+            }
+        }
+
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let device = Arc::new(RetryDevice {
+            fail: AtomicBool::new(true),
+            calls: AtomicUsize::new(0),
+        });
+        {
+            let mut guard = sandbox.lock().await;
+            guard.add_sandbox_storage("/retry-pending", false).await;
+            assert!(guard
+                .update_sandbox_storage("/retry-pending", device.clone())
+                .is_ok());
+            guard
+                .container_mounts
+                .insert("pending-container".into(), vec!["/retry-pending".into()]);
+        }
+        let agent_service = AgentService {
+            sandbox: sandbox.clone(),
+            init_mode: true,
+            oma: None,
+        };
+        let req = protocols::agent::RemoveContainerRequest {
+            container_id: "pending-container".into(),
+            ..Default::default()
+        };
+
+        assert!(agent_service
+            .remove_container(&mk_ttrpc_context(), req.clone())
+            .await
+            .is_err());
+        assert!(sandbox.lock().await.storages.contains_key("/retry-pending"));
+
+        device.fail.store(false, Ordering::Relaxed);
+        agent_service
+            .remove_container(&mk_ttrpc_context(), req)
+            .await
+            .unwrap();
+        let guard = sandbox.lock().await;
+        assert!(!guard.storages.contains_key("/retry-pending"));
+        assert!(!guard.container_mounts.contains_key("pending-container"));
+        assert_eq!(device.calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn remove_container_accepts_completed_failed_create_rollback_only_once() {
+        use kata_types::mount::StorageDevice;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CleanupDevice {
+            calls: AtomicUsize,
+        }
+
+        impl StorageDevice for CleanupDevice {
+            fn path(&self) -> Option<&str> {
+                Some("/failed-create")
+            }
+
+            fn cleanup(&self) -> Result<()> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let device = Arc::new(CleanupDevice {
+            calls: AtomicUsize::new(0),
+        });
+        let cid = "failed-create";
+        {
+            let mut guard = sandbox.lock().await;
+            guard.add_sandbox_storage("/failed-create", false).await;
+            assert!(guard
+                .update_sandbox_storage("/failed-create", device.clone())
+                .is_ok());
+            guard
+                .container_mounts
+                .insert(cid.to_string(), vec!["/failed-create".into()]);
+
+            remove_container_resources(&mut guard, cid).await.unwrap();
+            assert!(!guard.storages.contains_key("/failed-create"));
+        }
+        let agent_service = AgentService {
+            sandbox: sandbox.clone(),
+            init_mode: true,
+            oma: None,
+        };
+        let req = protocols::agent::RemoveContainerRequest {
+            container_id: cid.into(),
+            ..Default::default()
+        };
+
+        agent_service
+            .remove_container(&mk_ttrpc_context(), req.clone())
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
+            .unwrap();
+
+        let repeated_error = agent_service
+            .remove_container(&mk_ttrpc_context(), req)
+            .await
+            .unwrap_err();
+        assert!(format!("{repeated_error:?}").contains("Invalid container id"));
+
+        let unknown_error = agent_service
+            .remove_container(
+                &mk_ttrpc_context(),
+                protocols::agent::RemoveContainerRequest {
+                    container_id: "unknown".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{unknown_error:?}").contains("Invalid container id"));
+        assert_eq!(device.calls.load(Ordering::Relaxed), 1);
+        assert!(!sandbox.lock().await.storages.contains_key("/failed-create"));
     }
 }

@@ -243,14 +243,6 @@ async fn update_storage_device(
         .update_sandbox_storage(mount_point, device)
     {
         error!(logger, "failed to update device for storage"; "mount-point" => mount_point);
-        if let Err(e) = sandbox
-            .lock()
-            .await
-            .remove_sandbox_storage(mount_point)
-            .await
-        {
-            warn!(logger, "failed to remove dummy sandbox storage"; "error" => ?e);
-        }
         if let Err(e) = device.cleanup() {
             error!(logger, "failed to clean state for storage device"; "mount-point" => mount_point, "error" => ?e);
         }
@@ -260,6 +252,14 @@ async fn update_storage_device(
         ));
     }
     Ok(())
+}
+
+#[derive(Debug)]
+pub struct StorageAcquisition {
+    pub mounts: Vec<String>,
+    /// Mounts newly added by this request, used by retry-aware callers.
+    #[allow(dead_code)]
+    pub new_mounts: Vec<String>,
 }
 
 // add_storages takes a list of storages passed by the caller, and perform the
@@ -273,9 +273,175 @@ pub async fn add_storages(
     sandbox: &Arc<Mutex<Sandbox>>,
     cid: Option<String>,
     is_pod_sandbox: bool,
+) -> Result<StorageAcquisition> {
+    acquire_storages_with_handlers(
+        logger,
+        storages,
+        sandbox,
+        cid,
+        is_pod_sandbox,
+        &STORAGE_HANDLERS,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn add_storages_with_handlers(
+    logger: Logger,
+    storages: Vec<Storage>,
+    sandbox: &Arc<Mutex<Sandbox>>,
+    cid: Option<String>,
+    handlers: &StorageHandlerManager<Arc<dyn StorageHandler>>,
 ) -> Result<Vec<String>> {
+    acquire_storages_with_handlers(logger, storages, sandbox, cid, false, handlers)
+        .await
+        .map(|result| result.mounts)
+}
+
+async fn acquire_storages_with_handlers(
+    logger: Logger,
+    storages: Vec<Storage>,
+    sandbox: &Arc<Mutex<Sandbox>>,
+    cid: Option<String>,
+    is_pod_sandbox: bool,
+    handlers: &StorageHandlerManager<Arc<dyn StorageHandler>>,
+) -> Result<StorageAcquisition> {
+    let mut acquired = Vec::new();
+    let mut reused = Vec::new();
+    let result = add_storages_inner(
+        logger.clone(),
+        storages,
+        sandbox,
+        cid.clone(),
+        is_pod_sandbox,
+        handlers,
+        &mut acquired,
+        &mut reused,
+    )
+    .await;
+    if let Err(error) = result {
+        let cleanup_errors = rollback_storages(&mut acquired, sandbox).await;
+        if let Some(cid) = cid.as_ref() {
+            if !cleanup_errors.is_empty() {
+                preserve_rollback_owner(&acquired, sandbox, cid).await;
+            } else {
+                clear_reused_rollback_owner(&reused, sandbox, cid).await;
+            }
+        }
+        for cleanup_error in cleanup_errors {
+            warn!(logger, "failed to roll back storage"; "error" => ?cleanup_error);
+        }
+        return Err(error);
+    }
+    result
+}
+
+async fn preserve_rollback_owner(acquired: &[String], sandbox: &Arc<Mutex<Sandbox>>, cid: &str) {
+    let mut sandbox = sandbox.lock().await;
+    let mount_paths = acquired
+        .iter()
+        .map(|path| {
+            sandbox
+                .storages
+                .get(path)
+                .and_then(|state| state.path())
+                .filter(|path| !path.is_empty())
+                .unwrap_or(path)
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    let mounts = sandbox.container_mounts.entry(cid.to_string()).or_default();
+    for mount_path in mount_paths {
+        if !mounts.contains(&mount_path) {
+            mounts.push(mount_path);
+        }
+    }
+}
+
+async fn clear_reused_rollback_owner(reused: &[String], sandbox: &Arc<Mutex<Sandbox>>, cid: &str) {
+    let mut sandbox = sandbox.lock().await;
+    let remove_entry = if let Some(mounts) = sandbox.container_mounts.get_mut(cid) {
+        mounts.retain(|mount| !reused.contains(mount));
+        mounts.is_empty()
+    } else {
+        false
+    };
+    if remove_entry {
+        sandbox.container_mounts.remove(cid);
+    }
+}
+
+async fn rollback_storages(
+    acquired: &mut Vec<String>,
+    sandbox: &Arc<Mutex<Sandbox>>,
+) -> Vec<anyhow::Error> {
+    let mut errors = Vec::new();
+    while !acquired.is_empty() {
+        let rollback_errors = rollback_storage(acquired, sandbox).await;
+        if !rollback_errors.is_empty() {
+            errors.extend(rollback_errors);
+            break;
+        }
+    }
+    errors
+}
+
+async fn rollback_storage(
+    acquired: &mut Vec<String>,
+    sandbox: &Arc<Mutex<Sandbox>>,
+) -> Vec<anyhow::Error> {
+    let mut errors = Vec::new();
+    if let Some(path) = acquired.pop() {
+        if let Err(error) = sandbox.lock().await.remove_sandbox_storage(&path).await {
+            acquired.push(path);
+            errors.push(error);
+        }
+    }
+    errors
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn add_storages_inner(
+    logger: Logger,
+    storages: Vec<Storage>,
+    sandbox: &Arc<Mutex<Sandbox>>,
+    cid: Option<String>,
+    is_pod_sandbox: bool,
+    handlers: &StorageHandlerManager<Arc<dyn StorageHandler>>,
+    acquired: &mut Vec<String>,
+    reused: &mut Vec<String>,
+) -> Result<StorageAcquisition> {
     let mut mount_list = Vec::new();
+    let mut new_mounts = Vec::new();
     let mut processed_mount_points = HashSet::new();
+    let mut reuse_pending = true;
+    let has_multi_layer = storages.iter().any(is_multi_layer_storage);
+    let existing_mounts = if has_multi_layer {
+        Vec::new()
+    } else {
+        let sandbox = sandbox.lock().await;
+        cid.as_ref()
+            .filter(|cid| !sandbox.containers.contains_key(*cid))
+            .and_then(|cid| sandbox.container_mounts.get(cid))
+            .cloned()
+            .unwrap_or_default()
+    };
+    if storages.len() < existing_mounts.len() {
+        return Err(anyhow!(
+            "storage request does not consume all pending mounts for this container"
+        ));
+    }
+    if !existing_mounts.is_empty() {
+        let sandbox = sandbox.lock().await;
+        for (mount, storage) in existing_mounts.iter().zip(storages.iter()) {
+            if sandbox.storage_key_for_mount(mount) != storage.mount_point {
+                return Err(anyhow!(
+                    "storage {} does not match the pending mount order",
+                    storage.mount_point
+                ));
+            }
+        }
+    }
 
     for storage in &storages {
         // Try multi-layer storage handling first
@@ -304,12 +470,14 @@ pub async fn add_storages(
                     .find(|s| s.mount_point == *mp)
                     .map_or(storage.shared, |s| s.shared);
                 let state = sandbox.lock().await.add_sandbox_storage(mp, shared).await;
+                acquired.push(mp.clone());
 
                 // Only update device for the first occurrence
                 if state.ref_count().await == 1 {
                     update_storage_device(sandbox, mp, result.device.clone(), &logger).await?;
                 }
             }
+            acquired.extend(result.temp_mount_points.iter().cloned());
 
             // Add the primary mount point to the list first, followed by
             // the temporary backing mounts (upper, lower-*).  Cleanup
@@ -318,10 +486,13 @@ pub async fn add_storages(
             if let Some(path) = result.device.path() {
                 if !path.is_empty() {
                     mount_list.push(path.to_string());
+                    new_mounts.push(path.to_string());
                 }
             }
-            mount_list.extend(result.temp_mount_points);
+            mount_list.extend(result.temp_mount_points.clone());
+            new_mounts.extend(result.temp_mount_points.clone());
             mount_list.extend(result.verity_devices.clone());
+            new_mounts.extend(result.verity_devices.clone());
 
             // Record verity devices for cleanup
             if let Some(ref cid) = cid {
@@ -345,6 +516,41 @@ pub async fn add_storages(
 
         // Standard storage handling
         let path = storage.mount_point.clone();
+        let already_owned = {
+            let sandbox = sandbox.lock().await;
+            existing_mounts
+                .get(reused.len())
+                .filter(|_| reuse_pending)
+                .is_some_and(|mount| sandbox.storage_key_for_mount(mount) == path)
+        };
+        if already_owned {
+            reused.push(existing_mounts[reused.len()].clone());
+            acquired.push(path.clone());
+            let sandbox = sandbox.lock().await;
+            if let Some(mount_path) = sandbox
+                .storages
+                .get(&path)
+                .and_then(|state| state.path())
+                .filter(|path| !path.is_empty())
+            {
+                mount_list.push(mount_path.to_string());
+            }
+            continue;
+        }
+        reuse_pending = false;
+        let has_pending_owner = {
+            let sandbox = sandbox.lock().await;
+            existing_mounts
+                .iter()
+                .any(|mount| sandbox.storage_key_for_mount(mount) == path)
+        };
+        if has_pending_owner {
+            return Err(anyhow!(
+                "storage {} does not match the pending mount order",
+                path
+            ));
+        }
+
         // Wait before reserving storage so cancellation cannot leave a placeholder.
         let _setup_lock = lock_storage_target(&path).await?;
         let state = sandbox
@@ -352,10 +558,18 @@ pub async fn add_storages(
             .await
             .add_sandbox_storage(&path, storage.shared)
             .await;
+        acquired.push(path.clone());
         if state.ref_count().await > 1 {
             if let Some(p) = state.path() {
                 if !p.is_empty() {
-                    mount_list.push(p.to_string());
+                    sandbox
+                        .lock()
+                        .await
+                        .mount_aliases
+                        .insert(p.to_string(), storage.mount_point.clone());
+                    let mount_path = p.to_string();
+                    mount_list.push(mount_path.clone());
+                    new_mounts.push(mount_path);
                 }
             }
             // The device already exists.
@@ -363,7 +577,7 @@ pub async fn add_storages(
         }
 
         // Create device using handler
-        let device = if let Some(handler) = STORAGE_HANDLERS.handler(&storage.driver) {
+        let device = if let Some(handler) = handlers.handler(&storage.driver) {
             let logger =
                 logger.new(o!("subsystem" => "storage", "storage-type" => storage.driver.clone()));
             let mut ctx = StorageContext {
@@ -385,21 +599,23 @@ pub async fn add_storages(
                 update_storage_device(sandbox, &path, device.clone(), &logger).await?;
                 if let Some(p) = device.path() {
                     if !p.is_empty() {
-                        mount_list.push(p.to_string());
+                        let mount_path = p.to_string();
+                        mount_list.push(mount_path.clone());
+                        new_mounts.push(mount_path);
                     }
                 }
             }
             Err(e) => {
                 error!(logger, "failed to create device for storage"; "error" => ?e);
-                if let Err(e) = sandbox.lock().await.remove_sandbox_storage(&path).await {
-                    warn!(logger, "failed to remove dummy sandbox storage"; "error" => ?e);
-                }
                 return Err(e);
             }
         }
     }
 
-    Ok(mount_list)
+    Ok(StorageAcquisition {
+        mounts: mount_list,
+        new_mounts,
+    })
 }
 
 pub(crate) fn new_device(path: String) -> Result<Arc<dyn StorageDevice>> {
@@ -722,6 +938,8 @@ mod tests {
     use nix::mount::MsFlags;
     use protocols::agent::FSGroup;
     use std::fs::File;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex as StdMutex;
     use tempfile::{tempdir, Builder};
     use test_utils::{
         skip_if_not_root, skip_loop_by_user, skip_loop_if_not_root, skip_loop_if_root, TestUserType,
@@ -815,7 +1033,8 @@ mod tests {
             false,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .mounts;
         assert_eq!(mounts, vec![storage.mount_point.clone()]);
         assert!(is_mounted(&storage.mount_point).unwrap());
         assert_eq!(fs::metadata(&storage.mount_point).unwrap().gid(), 1234);
@@ -829,7 +1048,8 @@ mod tests {
         assert!(is_mounted(&storage.mount_point).unwrap());
         let mounts = add_storages(logger, vec![storage.clone()], &sandbox, None, false)
             .await
-            .unwrap();
+            .unwrap()
+            .mounts;
         assert_eq!(mounts, vec![storage.mount_point.clone()]);
         assert!(is_mounted(&storage.mount_point).unwrap());
     }
@@ -1220,7 +1440,8 @@ mod tests {
             assert!(!is_mounted(&alias).unwrap());
             let mounts = add_storages(logger, vec![adopting_storage], &sandbox, None, false)
                 .await
-                .unwrap();
+                .unwrap()
+                .mounts;
             assert_eq!(mounts, vec![alias.clone()]);
             assert!(is_mounted(&alias).unwrap());
             return;
@@ -1240,7 +1461,8 @@ mod tests {
             std::task::Poll::Ready(result) => result,
             std::task::Poll::Pending => adopting_setup.await,
         }
-        .unwrap();
+        .unwrap()
+        .mounts;
         assert_eq!(mounts, vec![alias.clone()]);
         assert!(sandbox.lock().await.storages.contains_key(&alias));
         assert!(is_mounted(&alias).unwrap());
@@ -1707,5 +1929,999 @@ mod tests {
         let dst_path = Path::new(dst);
 
         baremount(src_path, dst_path, "bind", MsFlags::MS_BIND, "", logger)
+    }
+
+    struct RecordingStorageDevice {
+        path: String,
+        driver: String,
+        events: Arc<StdMutex<Vec<String>>>,
+        fail_cleanup: Arc<AtomicBool>,
+        device_path: Option<String>,
+    }
+
+    impl RecordingStorageDevice {
+        fn new(
+            storage: &Storage,
+            events: Arc<StdMutex<Vec<String>>>,
+            fail_cleanup: Arc<AtomicBool>,
+        ) -> Self {
+            Self {
+                path: storage.mount_point.clone(),
+                driver: storage.driver.clone(),
+                events,
+                fail_cleanup,
+                device_path: None,
+            }
+        }
+    }
+
+    impl StorageDevice for RecordingStorageDevice {
+        fn path(&self) -> Option<&str> {
+            self.device_path.as_deref().or(Some(&self.path))
+        }
+
+        fn cleanup(&self) -> Result<()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("cleanup {}", self.driver));
+            if self.fail_cleanup.load(Ordering::Relaxed) {
+                return Err(anyhow!("injected {} cleanup failure", self.driver));
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct UpperHandler {
+        events: Arc<StdMutex<Vec<String>>>,
+        fail_cleanup: Arc<AtomicBool>,
+        device_path: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageHandler for UpperHandler {
+        async fn create_device(
+            &self,
+            storage: Storage,
+            _ctx: &mut StorageContext,
+        ) -> Result<Arc<dyn StorageDevice>> {
+            self.events.lock().unwrap().push("add upper".into());
+            let mut device = RecordingStorageDevice::new(
+                &storage,
+                self.events.clone(),
+                self.fail_cleanup.clone(),
+            );
+            device.device_path = self.device_path.clone().map(|path| {
+                if storage.mount_point == "/second-request-upper" {
+                    "/second-returned-device-root".into()
+                } else {
+                    path
+                }
+            });
+            Ok(Arc::new(device))
+        }
+
+        fn driver_types(&self) -> &[&str] {
+            &["upper"]
+        }
+    }
+
+    #[derive(Default)]
+    struct OverlayHandler {
+        events: Arc<StdMutex<Vec<String>>>,
+        fail_cleanup: Option<Arc<AtomicBool>>,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageHandler for OverlayHandler {
+        async fn create_device(
+            &self,
+            storage: Storage,
+            _ctx: &mut StorageContext,
+        ) -> Result<Arc<dyn StorageDevice>> {
+            self.events.lock().unwrap().push("add overlay".into());
+            if let Some(fail_cleanup) = self.fail_cleanup.clone() {
+                let device =
+                    RecordingStorageDevice::new(&storage, self.events.clone(), fail_cleanup);
+                return Ok(Arc::new(device));
+            }
+            Err(anyhow!("injected overlay creation failure"))
+        }
+
+        fn driver_types(&self) -> &[&str] {
+            &["overlay"]
+        }
+    }
+
+    fn test_handlers(
+        upper: Arc<UpperHandler>,
+        overlay: Arc<OverlayHandler>,
+    ) -> StorageHandlerManager<Arc<dyn StorageHandler>> {
+        let mut manager: StorageHandlerManager<Arc<dyn StorageHandler>> =
+            StorageHandlerManager::new();
+        manager.add_handler(&["upper"], upper).unwrap();
+        manager.add_handler(&["overlay"], overlay).unwrap();
+        manager
+    }
+
+    fn test_storage(driver: &str, mount_point: &str, shared: bool) -> Storage {
+        Storage {
+            driver: driver.into(),
+            mount_point: mount_point.into(),
+            shared,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_overlay_rolls_back_upper_in_order() {
+        let upper = Arc::new(UpperHandler::default());
+        let overlay = Arc::new(OverlayHandler {
+            events: upper.events.clone(),
+            ..Default::default()
+        });
+        let events = upper.events.clone();
+        let handlers = test_handlers(upper, overlay);
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+
+        let result = add_storages_with_handlers(
+            logger,
+            vec![
+                test_storage("upper", "/upper", false),
+                test_storage("overlay", "/overlay", false),
+            ],
+            &sandbox,
+            None,
+            &handlers,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["add upper", "add overlay", "cleanup upper"]
+        );
+        assert!(!sandbox.lock().await.storages.contains_key("/upper"));
+    }
+
+    #[tokio::test]
+    async fn rollback_releases_only_this_callers_reference_to_shared_storage() {
+        let upper = Arc::new(UpperHandler::default());
+        let overlay = Arc::new(OverlayHandler {
+            events: upper.events.clone(),
+            ..Default::default()
+        });
+        let events = upper.events.clone();
+        let handlers = test_handlers(upper, overlay);
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let shared = test_storage("upper", "/shared-upper", true);
+        {
+            let mut guard = sandbox.lock().await;
+            guard.add_sandbox_storage(&shared.mount_point, true).await;
+            let device = RecordingStorageDevice::new(
+                &shared,
+                events.clone(),
+                Arc::new(AtomicBool::new(false)),
+            );
+            assert!(guard
+                .update_sandbox_storage(&shared.mount_point, Arc::new(device))
+                .is_ok());
+        }
+
+        let result = add_storages_with_handlers(
+            logger,
+            vec![shared.clone(), test_storage("overlay", "/overlay", false)],
+            &sandbox,
+            None,
+            &handlers,
+        )
+        .await;
+
+        assert!(result.is_err());
+        let guard = sandbox.lock().await;
+        assert_eq!(
+            guard
+                .storages
+                .get(&shared.mount_point)
+                .unwrap()
+                .ref_count()
+                .await,
+            1
+        );
+        assert_eq!(*events.lock().unwrap(), ["add overlay"]);
+    }
+
+    #[tokio::test]
+    async fn failed_storage_cleanup_retains_state_for_retry() {
+        let upper = Arc::new(UpperHandler::default());
+        let overlay = Arc::new(OverlayHandler {
+            events: upper.events.clone(),
+            ..Default::default()
+        });
+        let events = upper.events.clone();
+        let fail_cleanup = upper.fail_cleanup.clone();
+        let handlers = test_handlers(upper, overlay);
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        add_storages_with_handlers(
+            logger,
+            vec![test_storage("upper", "/upper", false)],
+            &sandbox,
+            None,
+            &handlers,
+        )
+        .await
+        .unwrap();
+
+        let cid = "retry-owner";
+        sandbox
+            .lock()
+            .await
+            .container_mounts
+            .insert(cid.into(), vec!["/upper".into()]);
+        fail_cleanup.store(true, Ordering::Relaxed);
+        let mut guard = sandbox.lock().await;
+        assert!(crate::rpc::remove_container_resources(&mut guard, cid)
+            .await
+            .is_err());
+        assert!(guard.storages.contains_key("/upper"));
+        assert_eq!(
+            guard.container_mounts.get(cid),
+            Some(&vec!["/upper".into()])
+        );
+
+        fail_cleanup.store(false, Ordering::Relaxed);
+        crate::rpc::remove_container_resources(&mut guard, cid)
+            .await
+            .unwrap();
+        assert!(!guard.storages.contains_key("/upper"));
+        assert!(!guard.container_mounts.contains_key(cid));
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["add upper", "cleanup upper", "cleanup upper"]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_rollback_keeps_retryable_owner_without_reacquiring() {
+        let upper = Arc::new(UpperHandler {
+            device_path: Some("/returned-device-root".into()),
+            fail_cleanup: Arc::new(AtomicBool::new(true)),
+            ..Default::default()
+        });
+        let overlay = Arc::new(OverlayHandler {
+            events: upper.events.clone(),
+            ..Default::default()
+        });
+        let events = upper.events.clone();
+        let fail_cleanup = upper.fail_cleanup.clone();
+        let handlers = test_handlers(upper, overlay);
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let cid = "retry-create-owner";
+
+        let result = add_storages_with_handlers(
+            logger.clone(),
+            vec![
+                test_storage("upper", "/request-upper", false),
+                test_storage("overlay", "/overlay", false),
+            ],
+            &sandbox,
+            Some(cid.into()),
+            &handlers,
+        )
+        .await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "injected overlay creation failure"
+        );
+        {
+            let guard = sandbox.lock().await;
+            assert_eq!(
+                guard
+                    .storages
+                    .get("/request-upper")
+                    .unwrap()
+                    .ref_count()
+                    .await,
+                1
+            );
+            assert_eq!(
+                guard.container_mounts.get(cid),
+                Some(&vec!["/returned-device-root".to_string()])
+            );
+            assert_eq!(
+                guard.mount_aliases.get("/returned-device-root"),
+                Some(&"/request-upper".to_string())
+            );
+        }
+
+        let mounts = add_storages_with_handlers(
+            logger,
+            vec![test_storage("upper", "/request-upper", false)],
+            &sandbox,
+            Some(cid.into()),
+            &handlers,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(mounts, ["/returned-device-root"]);
+        let mut guard = sandbox.lock().await;
+        assert_eq!(
+            guard
+                .storages
+                .get("/request-upper")
+                .unwrap()
+                .ref_count()
+                .await,
+            1
+        );
+        assert_eq!(
+            guard.container_mounts.get(cid),
+            Some(&vec!["/returned-device-root".to_string()])
+        );
+        assert!(crate::rpc::remove_container_resources(&mut guard, cid)
+            .await
+            .is_err());
+        assert_eq!(
+            guard.container_mounts.get(cid),
+            Some(&vec!["/returned-device-root".to_string()])
+        );
+        assert!(guard.storages.contains_key("/request-upper"));
+
+        fail_cleanup.store(false, Ordering::Relaxed);
+        crate::rpc::remove_container_resources(&mut guard, cid)
+            .await
+            .unwrap();
+        assert!(!guard.storages.contains_key("/request-upper"));
+        assert!(!guard.container_mounts.contains_key(cid));
+        assert!(!guard.mount_aliases.contains_key("/returned-device-root"));
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                "add upper",
+                "add overlay",
+                "cleanup upper",
+                "cleanup upper",
+                "cleanup upper"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_failed_rollback_owns_each_retained_mount_once() {
+        let upper = Arc::new(UpperHandler {
+            fail_cleanup: Arc::new(AtomicBool::new(true)),
+            ..Default::default()
+        });
+        let overlay = Arc::new(OverlayHandler {
+            events: upper.events.clone(),
+            ..Default::default()
+        });
+        let events = upper.events.clone();
+        let fail_cleanup = upper.fail_cleanup.clone();
+        let handlers = test_handlers(upper, overlay);
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let cid = "repeated-rollback-owner";
+
+        assert!(add_storages_with_handlers(
+            logger.clone(),
+            vec![
+                test_storage("upper", "/upper", false),
+                test_storage("overlay", "/overlay", false),
+            ],
+            &sandbox,
+            Some(cid.into()),
+            &handlers,
+        )
+        .await
+        .is_err());
+
+        assert!(add_storages_with_handlers(
+            logger,
+            vec![
+                test_storage("upper", "/upper", false),
+                test_storage("overlay", "/overlay", false),
+                test_storage("unsupported", "/unsupported", false),
+            ],
+            &sandbox,
+            Some(cid.into()),
+            &handlers,
+        )
+        .await
+        .is_err());
+
+        let mut guard = sandbox.lock().await;
+        assert_eq!(
+            guard.container_mounts.get(cid),
+            Some(&vec!["/upper".to_string()])
+        );
+        assert_eq!(guard.storages.get("/upper").unwrap().ref_count().await, 1);
+        assert!(!guard.storages.contains_key("/overlay"));
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                "add upper",
+                "add overlay",
+                "cleanup upper",
+                "add overlay",
+                "cleanup upper"
+            ]
+        );
+
+        fail_cleanup.store(false, Ordering::Relaxed);
+        crate::rpc::remove_container_resources(&mut guard, cid)
+            .await
+            .unwrap();
+        assert!(guard.storages.is_empty());
+        assert!(!guard.container_mounts.contains_key(cid));
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                "add upper",
+                "add overlay",
+                "cleanup upper",
+                "add overlay",
+                "cleanup upper",
+                "cleanup upper"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_retry_rollback_clears_reused_pending_owner() {
+        let upper = Arc::new(UpperHandler {
+            fail_cleanup: Arc::new(AtomicBool::new(true)),
+            ..Default::default()
+        });
+        let overlay = Arc::new(OverlayHandler {
+            events: upper.events.clone(),
+            ..Default::default()
+        });
+        let fail_cleanup = upper.fail_cleanup.clone();
+        let handlers = test_handlers(upper, overlay);
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let cid = "successful-retry-rollback";
+
+        assert!(add_storages_with_handlers(
+            logger.clone(),
+            vec![
+                test_storage("upper", "/upper", false),
+                test_storage("overlay", "/overlay", false),
+            ],
+            &sandbox,
+            Some(cid.into()),
+            &handlers,
+        )
+        .await
+        .is_err());
+        fail_cleanup.store(false, Ordering::Relaxed);
+
+        assert!(add_storages_with_handlers(
+            logger,
+            vec![
+                test_storage("upper", "/upper", false),
+                test_storage("overlay", "/overlay", false),
+            ],
+            &sandbox,
+            Some(cid.into()),
+            &handlers,
+        )
+        .await
+        .is_err());
+
+        let guard = sandbox.lock().await;
+        assert!(!guard.storages.contains_key("/upper"));
+        assert!(!guard.container_mounts.contains_key(cid));
+    }
+
+    #[tokio::test]
+    async fn pending_owner_is_reused_only_as_an_ordered_prefix() {
+        let upper = Arc::new(UpperHandler {
+            fail_cleanup: Arc::new(AtomicBool::new(true)),
+            ..Default::default()
+        });
+        let overlay = Arc::new(OverlayHandler {
+            events: upper.events.clone(),
+            ..Default::default()
+        });
+        let fail_cleanup = upper.fail_cleanup.clone();
+        let handlers = test_handlers(upper, overlay);
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let cid = "ordered-prefix-owner";
+        assert!(add_storages_with_handlers(
+            logger.clone(),
+            vec![
+                test_storage("upper", "/upper", false),
+                test_storage("overlay", "/overlay", false),
+            ],
+            &sandbox,
+            Some(cid.into()),
+            &handlers,
+        )
+        .await
+        .is_err());
+
+        let result = add_storages_with_handlers(
+            logger,
+            vec![
+                test_storage("overlay", "/new-overlay", false),
+                test_storage("upper", "/upper", false),
+            ],
+            &sandbox,
+            Some(cid.into()),
+            &handlers,
+        )
+        .await;
+
+        assert!(result.is_err());
+        let mut guard = sandbox.lock().await;
+        assert!(!guard.storages.contains_key("/new-overlay"));
+        assert_eq!(guard.storages.get("/upper").unwrap().ref_count().await, 1);
+        assert_eq!(
+            guard.container_mounts.get(cid),
+            Some(&vec!["/upper".to_string()])
+        );
+        fail_cleanup.store(false, Ordering::Relaxed);
+        crate::rpc::remove_container_resources(&mut guard, cid)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn truncated_pending_alias_owner_is_rejected_before_reuse() {
+        let fail_upper_cleanup = Arc::new(AtomicBool::new(true));
+        let fail_overlay_cleanup = Arc::new(AtomicBool::new(true));
+        let upper = Arc::new(UpperHandler {
+            device_path: Some("/returned-device-root".into()),
+            fail_cleanup: fail_upper_cleanup.clone(),
+            ..Default::default()
+        });
+        let overlay = Arc::new(OverlayHandler {
+            events: upper.events.clone(),
+            fail_cleanup: Some(fail_overlay_cleanup.clone()),
+        });
+        let handlers = test_handlers(upper.clone(), overlay);
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let cid = "truncated-alias-owner";
+        assert!(add_storages_with_handlers(
+            logger.clone(),
+            vec![
+                test_storage("upper", "/request-upper", false),
+                test_storage("overlay", "/nested-overlay", false),
+                test_storage("unsupported", "/unsupported", false),
+            ],
+            &sandbox,
+            Some(cid.into()),
+            &handlers,
+        )
+        .await
+        .is_err());
+
+        let result = add_storages_with_handlers(
+            logger,
+            vec![test_storage("upper", "/request-upper", false)],
+            &sandbox,
+            Some(cid.into()),
+            &handlers,
+        )
+        .await;
+        assert!(result.is_err());
+        let mut guard = sandbox.lock().await;
+        assert_eq!(
+            guard.container_mounts.get(cid),
+            Some(&vec![
+                "/returned-device-root".into(),
+                "/nested-overlay".into()
+            ])
+        );
+        assert_eq!(
+            guard
+                .storages
+                .get("/request-upper")
+                .unwrap()
+                .ref_count()
+                .await,
+            1
+        );
+        assert_eq!(
+            guard
+                .storages
+                .get("/nested-overlay")
+                .unwrap()
+                .ref_count()
+                .await,
+            1
+        );
+        fail_upper_cleanup.store(false, Ordering::Relaxed);
+        fail_overlay_cleanup.store(false, Ordering::Relaxed);
+        crate::rpc::remove_container_resources(&mut guard, cid)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_owner_is_not_silently_reused_for_duplicate_resources() {
+        let upper = Arc::new(UpperHandler {
+            fail_cleanup: Arc::new(AtomicBool::new(true)),
+            ..Default::default()
+        });
+        let overlay = Arc::new(OverlayHandler {
+            events: upper.events.clone(),
+            ..Default::default()
+        });
+        let fail_cleanup = upper.fail_cleanup.clone();
+        let handlers = test_handlers(upper, overlay);
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let cid = "duplicate-resource-owner";
+        assert!(add_storages_with_handlers(
+            logger.clone(),
+            vec![
+                test_storage("upper", "/upper", false),
+                test_storage("overlay", "/overlay", false),
+            ],
+            &sandbox,
+            Some(cid.into()),
+            &handlers,
+        )
+        .await
+        .is_err());
+
+        let result = add_storages_with_handlers(
+            logger,
+            vec![
+                test_storage("upper", "/upper", false),
+                test_storage("upper", "/upper", false),
+            ],
+            &sandbox,
+            Some(cid.into()),
+            &handlers,
+        )
+        .await;
+
+        assert!(result.is_err());
+        let mut guard = sandbox.lock().await;
+        assert_eq!(guard.storages.get("/upper").unwrap().ref_count().await, 1);
+        assert_eq!(
+            guard.container_mounts.get(cid),
+            Some(&vec!["/upper".to_string()])
+        );
+        fail_cleanup.store(false, Ordering::Relaxed);
+        crate::rpc::remove_container_resources(&mut guard, cid)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_nested_rollback_preserves_original_mount_order_for_retry() {
+        let upper = Arc::new(UpperHandler::default());
+        let fail_overlay_cleanup = Arc::new(AtomicBool::new(true));
+        let overlay = Arc::new(OverlayHandler {
+            events: upper.events.clone(),
+            fail_cleanup: Some(fail_overlay_cleanup.clone()),
+        });
+        let events = upper.events.clone();
+        let handlers = test_handlers(upper, overlay);
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let cid = "nested-retry-owner";
+
+        let result = add_storages_with_handlers(
+            logger,
+            vec![
+                test_storage("upper", "/upper", false),
+                test_storage("overlay", "/nested-overlay", false),
+                test_storage("unsupported", "/unsupported", false),
+            ],
+            &sandbox,
+            Some(cid.into()),
+            &handlers,
+        )
+        .await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Failed to find the storage handler unsupported"
+        );
+        let mut guard = sandbox.lock().await;
+        assert_eq!(
+            guard.container_mounts.get(cid),
+            Some(&vec!["/upper".to_string(), "/nested-overlay".to_string()])
+        );
+        assert_eq!(guard.storages.get("/upper").unwrap().ref_count().await, 1);
+        assert_eq!(
+            guard
+                .storages
+                .get("/nested-overlay")
+                .unwrap()
+                .ref_count()
+                .await,
+            1
+        );
+        assert!(crate::rpc::remove_container_resources(&mut guard, cid)
+            .await
+            .is_err());
+        assert_eq!(
+            guard.container_mounts.get(cid),
+            Some(&vec!["/upper".to_string(), "/nested-overlay".to_string()])
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                "add upper",
+                "add overlay",
+                "cleanup overlay",
+                "cleanup overlay"
+            ]
+        );
+
+        fail_overlay_cleanup.store(false, Ordering::Relaxed);
+        crate::rpc::remove_container_resources(&mut guard, cid)
+            .await
+            .unwrap();
+        assert!(guard.storages.is_empty());
+        assert!(!guard.container_mounts.contains_key(cid));
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                "add upper",
+                "add overlay",
+                "cleanup overlay",
+                "cleanup overlay",
+                "cleanup overlay",
+                "cleanup upper"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_rollback_without_cid_does_not_create_an_owner() {
+        let upper = Arc::new(UpperHandler {
+            fail_cleanup: Arc::new(AtomicBool::new(true)),
+            ..Default::default()
+        });
+        let overlay = Arc::new(OverlayHandler {
+            events: upper.events.clone(),
+            ..Default::default()
+        });
+        let handlers = test_handlers(upper, overlay);
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+
+        assert!(add_storages_with_handlers(
+            logger,
+            vec![
+                test_storage("upper", "/upper", false),
+                test_storage("overlay", "/overlay", false),
+            ],
+            &sandbox,
+            None,
+            &handlers,
+        )
+        .await
+        .is_err());
+
+        let guard = sandbox.lock().await;
+        assert!(guard.container_mounts.is_empty());
+        assert_eq!(guard.storages.get("/upper").unwrap().ref_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn shared_rollback_does_not_create_a_pending_owner() {
+        let upper = Arc::new(UpperHandler::default());
+        let overlay = Arc::new(OverlayHandler {
+            events: upper.events.clone(),
+            ..Default::default()
+        });
+        let events = upper.events.clone();
+        let handlers = test_handlers(upper, overlay);
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let shared = test_storage("upper", "/shared-upper", true);
+        {
+            let mut guard = sandbox.lock().await;
+            guard.add_sandbox_storage(&shared.mount_point, true).await;
+            let device =
+                RecordingStorageDevice::new(&shared, events, Arc::new(AtomicBool::new(true)));
+            assert!(guard
+                .update_sandbox_storage(&shared.mount_point, Arc::new(device))
+                .is_ok());
+        }
+
+        assert!(add_storages_with_handlers(
+            logger,
+            vec![shared, test_storage("overlay", "/overlay", false)],
+            &sandbox,
+            Some("shared-owner".into()),
+            &handlers,
+        )
+        .await
+        .is_err());
+
+        let guard = sandbox.lock().await;
+        assert!(guard.container_mounts.is_empty());
+        assert_eq!(
+            guard
+                .storages
+                .get("/shared-upper")
+                .unwrap()
+                .ref_count()
+                .await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_rollback_stops_before_upper_and_preserves_pending_records() {
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let fail_overlay_cleanup = Arc::new(AtomicBool::new(true));
+        for (storage, fail_cleanup) in [
+            (
+                test_storage("upper", "/upper", false),
+                Arc::new(AtomicBool::new(false)),
+            ),
+            (
+                test_storage("overlay", "/overlay", false),
+                fail_overlay_cleanup.clone(),
+            ),
+        ] {
+            let mut guard = sandbox.lock().await;
+            guard.add_sandbox_storage(&storage.mount_point, false).await;
+            let device = RecordingStorageDevice::new(&storage, events.clone(), fail_cleanup);
+            assert!(guard
+                .update_sandbox_storage(&storage.mount_point, Arc::new(device))
+                .is_ok());
+        }
+        let mut acquired = vec!["/upper".to_string(), "/overlay".to_string()];
+
+        let errors = rollback_storages(&mut acquired, &sandbox).await;
+
+        assert_eq!(errors.len(), 1);
+        assert_eq!(acquired, ["/upper", "/overlay"]);
+        assert_eq!(*events.lock().unwrap(), ["cleanup overlay"]);
+        let guard = sandbox.lock().await;
+        assert!(guard.storages.contains_key("/overlay"));
+        assert!(guard.storages.contains_key("/upper"));
+        drop(guard);
+
+        fail_overlay_cleanup.store(false, Ordering::Relaxed);
+        assert!(rollback_storages(&mut acquired, &sandbox).await.is_empty());
+        assert!(acquired.is_empty());
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["cleanup overlay", "cleanup overlay", "cleanup upper"]
+        );
+        assert!(sandbox.lock().await.storages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn device_path_does_not_replace_sandbox_request_key() {
+        let upper = Arc::new(UpperHandler {
+            device_path: Some("/returned-device-root".into()),
+            ..Default::default()
+        });
+        let overlay = Arc::new(OverlayHandler {
+            events: upper.events.clone(),
+            ..Default::default()
+        });
+        let handlers = test_handlers(upper, overlay);
+        let logger = Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let create_cid = "create-container-owner";
+        let add_cid = "add-storages-owner";
+
+        let mounts = add_storages_with_handlers(
+            logger.clone(),
+            vec![test_storage("upper", "/request-upper", false)],
+            &sandbox,
+            Some(create_cid.into()),
+            &handlers,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(mounts, ["/returned-device-root"]);
+        let mut guard = sandbox.lock().await;
+        assert!(guard.storages.contains_key("/request-upper"));
+        assert!(!guard.storages.contains_key("/returned-device-root"));
+        assert_eq!(
+            guard.mount_aliases.get("/returned-device-root"),
+            Some(&"/request-upper".to_string())
+        );
+        // Match create-container's production inventory assignment with the
+        // public returned mount path, not a manually substituted request key.
+        guard
+            .container_mounts
+            .insert(create_cid.into(), mounts.clone());
+        drop(guard);
+
+        let added_mounts = add_storages_with_handlers(
+            logger.clone(),
+            vec![test_storage("upper", "/request-upper", false)],
+            &sandbox,
+            Some(add_cid.into()),
+            &handlers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(added_mounts, ["/returned-device-root"]);
+        sandbox
+            .lock()
+            .await
+            .container_mounts
+            .entry(add_cid.into())
+            .or_default()
+            .extend(added_mounts);
+
+        assert!(add_storages_with_handlers(
+            logger,
+            vec![
+                test_storage("upper", "/second-request-upper", false),
+                test_storage("overlay", "/overlay", false),
+            ],
+            &sandbox,
+            None,
+            &handlers,
+        )
+        .await
+        .is_err());
+        assert!(!sandbox
+            .lock()
+            .await
+            .storages
+            .contains_key("/second-request-upper"));
+
+        let mut guard = sandbox.lock().await;
+        crate::rpc::remove_container_resources(&mut guard, create_cid)
+            .await
+            .unwrap();
+        assert_eq!(
+            guard
+                .storages
+                .get("/request-upper")
+                .unwrap()
+                .ref_count()
+                .await,
+            1
+        );
+        assert!(!guard.container_mounts.contains_key(create_cid));
+        assert!(guard.container_mounts.contains_key(add_cid));
+        assert_eq!(
+            guard.mount_aliases.get("/returned-device-root"),
+            Some(&"/request-upper".to_string())
+        );
+
+        crate::rpc::remove_container_resources(&mut guard, add_cid)
+            .await
+            .unwrap();
+        assert!(!guard.storages.contains_key("/request-upper"));
+        assert!(!guard.container_mounts.contains_key(add_cid));
+        assert!(!guard.mount_aliases.contains_key("/returned-device-root"));
+
+        guard.container_mounts.insert(
+            "unresolved-owner".into(),
+            vec!["/returned-device-root".into()],
+        );
+        assert!(
+            crate::rpc::remove_container_resources(&mut guard, "unresolved-owner")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            guard.container_mounts.get("unresolved-owner"),
+            Some(&vec!["/returned-device-root".into()])
+        );
     }
 }

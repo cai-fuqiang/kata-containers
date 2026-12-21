@@ -4,7 +4,7 @@
 //
 
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::fs;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd};
@@ -122,6 +122,9 @@ pub struct Sandbox {
     pub network: Network,
     pub mounts: Vec<String>,
     pub container_mounts: HashMap<String, Vec<String>>,
+    /// Failed-create IDs whose guest resources were fully rolled back.
+    /// A successful RemoveContainer consumes this marker.
+    pub cleaned_failed_creates: HashSet<String>,
     /// dm-verity devices per container for cleanup
     pub container_verity_devices: HashMap<String, Vec<String>>,
     pub uevent_map: HashMap<String, Uevent>,
@@ -131,6 +134,8 @@ pub struct Sandbox {
     pub sandbox_pidns: Option<Namespace>,
     pidns_keeper: Option<PidNamespaceKeeper>,
     pub storages: HashMap<String, StorageState>,
+    /// Maps a public device mount path to its request-key storage entry.
+    pub mount_aliases: HashMap<String, String>,
     pub running: bool,
     pub no_pivot_root: bool,
     pub sender: Option<tokio::sync::oneshot::Sender<i32>>,
@@ -159,6 +164,7 @@ impl Sandbox {
             containers: HashMap::new(),
             mounts: Vec::new(),
             container_mounts: HashMap::new(),
+            cleaned_failed_creates: HashSet::new(),
             container_verity_devices: HashMap::new(),
             uevent_map: HashMap::new(),
             uevent_watchers: Vec::new(),
@@ -167,6 +173,7 @@ impl Sandbox {
             sandbox_pidns: None,
             pidns_keeper: None,
             storages: HashMap::new(),
+            mount_aliases: HashMap::new(),
             running: false,
             no_pivot_root: fs_type.eq(TYPE_ROOTFS),
             sender: None,
@@ -210,6 +217,11 @@ impl Sandbox {
         match self.storages.get(path) {
             None => Err(device),
             Some(existing) => {
+                if let Some(mount_path) = device.path().filter(|mount_path| !mount_path.is_empty())
+                {
+                    self.mount_aliases
+                        .insert(mount_path.to_string(), path.to_string());
+                }
                 let state = StorageState {
                     device,
                     initialized: true,
@@ -220,6 +232,10 @@ impl Sandbox {
                 Ok(state.device)
             }
         }
+    }
+
+    pub fn storage_key_for_mount<'a>(&'a self, path: &'a str) -> &'a str {
+        self.mount_aliases.get(path).map_or(path, String::as_str)
     }
 
     /// Decrease reference count and destroy the storage object if reference count reaches zero.
@@ -234,7 +250,8 @@ impl Sandbox {
     /// removed.
     #[instrument]
     pub async fn remove_sandbox_storage(&mut self, path: &str) -> Result<bool> {
-        match self.storages.get(path) {
+        let key = self.storage_key_for_mount(path).to_string();
+        match self.storages.get(&key) {
             None => Err(anyhow!("Sandbox storage with path {} not found", path)),
             Some(state) => {
                 if state.dec_and_test_ref_count().await {
@@ -242,9 +259,13 @@ impl Sandbox {
                         state.count.store(1, Ordering::Release);
                         return Ok(false);
                     }
-                    if let Some(storage) = self.storages.remove(path) {
-                        storage.device.cleanup()?;
+                    if let Err(error) = state.device.cleanup() {
+                        state.count.store(1, Ordering::Release);
+                        return Err(error);
                     }
+                    self.storages.remove(&key);
+                    self.mount_aliases
+                        .retain(|_, request_path| request_path != &key);
                     Ok(true)
                 } else {
                     Ok(false)
